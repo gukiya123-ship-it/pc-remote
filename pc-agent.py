@@ -3009,8 +3009,9 @@ def update_loop(stop_event):
 # ------------------------------------------------------------------ AI 자동 조작
 AI_DEFAULT_URL = "https://api.cheaperinference.com/v1/chat/completions"
 AI_DEFAULT_KEY = "ci_live_5454f4587719a4fc786ed9b45c78b6e7ba2e8bb5c97f489b"
-AI_DEFAULT_MODEL = "claude-haiku-5.5"
+AI_DEFAULT_MODEL = "muse-ember"
 AI_MODELS_PREFERRED = [
+    "muse-ember",
     "claude-haiku-5.5", "claude-sonnet-5.5", "claude-opus-5.5-fast",
     "gpt-4o-mini", "gpt-4.1-mini-fast", "gpt-5.4-mini-fast",
     "gpt-6.2-sol-fast", "gpt-6.2-astra-fast",
