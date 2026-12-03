@@ -103,6 +103,13 @@
     var el = $(id);
     if (el) el.textContent = text;
   }
+  function errText(msg) {
+    if (!msg) return "불러오지 못했어요.";
+    if (/Failed to fetch|NetworkError|Load failed|Network request failed/i.test(msg)) {
+      return "PC에 연결하지 못했어요. PC 전원과 pc-agent.py 실행을 확인해 주세요.";
+    }
+    return msg;
+  }
 
   /* ------------------------------------------------------------ 연결 */
   function setPill(text, cls) {
@@ -1327,7 +1334,7 @@
       });
     } catch (e) {
       box.innerHTML = "";
-      box.appendChild(el("div", "empty", e.message || "창 목록을 불러오지 못했어요."));
+      box.appendChild(el("div", "empty", errText(e.message) || "창 목록을 불러오지 못했어요."));
     }
   }
   $("btnWinRefresh").addEventListener("click", loadWindows);
@@ -1412,7 +1419,7 @@
       });
     } catch (e) {
       box.innerHTML = "";
-      box.appendChild(el("div", "empty", e.message || "폴더를 읽지 못했어요."));
+      box.appendChild(el("div", "empty", errText(e.message) || "폴더를 읽지 못했어요."));
     }
   }
 
@@ -1491,7 +1498,7 @@
       });
     } catch (e) {
       box.innerHTML = "";
-      box.appendChild(el("div", "empty", e.message || "검색하지 못했어요."));
+      box.appendChild(el("div", "empty", errText(e.message) || "검색하지 못했어요."));
       setText("searchCount", "실패");
     }
   }
