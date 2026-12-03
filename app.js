@@ -2078,8 +2078,11 @@
     try {
       renderAsideInfo(await api("/health", { timeout: 8000 }));
     } catch (e) {
-      $("asideState").className = "statusline err";
-      $("asideState").textContent = "어사이드 상태를 확인하지 못했어요: " + e.message;
+      var off = /fetch|network|load failed/i.test(e.message || "");
+      $("asideState").className = "statusline " + (off ? "warn" : "err");
+      $("asideState").textContent = off
+        ? "PC에 연결되지 않아 어사이드 상태를 확인하지 못했어요."
+        : "어사이드 상태를 확인하지 못했어요: " + e.message;
     }
   }
 
@@ -2124,7 +2127,10 @@
       );
     } catch (e) {
       aside.busy = false;
-      asideStatus("상태를 읽지 못했어요: " + e.message, "err");
+      var pmsg = /fetch|network|load failed/i.test(e.message || "")
+        ? "PC 연결이 끊겨 상태를 못 읽어요 · 다시 붙으면 이어서 볼게요"
+        : e.message;
+      asideStatus(pmsg, "err");
       return;
     }
     aside.busy = false;
@@ -2189,10 +2195,13 @@
       aside.running = false;
       $("btnAsideRun").disabled = false;
       $("btnAsideStop").disabled = true;
-      asideLine("✕ " + e.message, "err");
-      asideStatus(e.message, "err");
+      var emsg = /fetch|network|load failed/i.test(e.message || "")
+        ? "PC에 연결되지 않았어요. PC 전원과 pc-agent.py 실행을 확인해 주세요."
+        : e.message;
+      asideLine("✕ " + emsg, "err");
+      asideStatus(emsg, "err");
       if (aside.mode === "aside" && !S.ai.running) aiBadge("오류", "err");
-      toast(e.message, true);
+      toast(emsg, true);
     }
   }
 
