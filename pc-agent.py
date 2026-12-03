@@ -1711,13 +1711,19 @@ def _trim_working_sets():
         if not psapi.EnumProcesses(arr, ctypes.sizeof(arr), ctypes.byref(need)):
             raise OSError("프로세스 목록을 읽지 못했습니다.")
         total = min(count, int(need.value // ctypes.sizeof(wintypes.DWORD)))
-        access = 0x1000 | 0x0100  # PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SET_QUOTA
+        # EmptyWorkingSet 는 PROCESS_QUERY_INFORMATION + PROCESS_SET_QUOTA 를 요구한다.
+        # 권한이 막히는 프로세스는 제한된 조회 권한으로 한 번 더 시도한다.
+        accesses = (0x0400 | 0x0100, 0x1000 | 0x0100)
         trimmed = skipped = failed = 0
         for pid in list(arr[:total]):
             if pid in skip:
                 skipped += 1
                 continue
-            handle = k32.OpenProcess(access, False, pid)
+            handle = 0
+            for access in accesses:
+                handle = k32.OpenProcess(access, False, pid)
+                if handle:
+                    break
             if not handle:
                 failed += 1
                 continue

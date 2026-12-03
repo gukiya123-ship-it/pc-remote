@@ -1603,7 +1603,7 @@
     b.addEventListener("click", function () {
       $("searchRootSeg").querySelectorAll("button").forEach(function (x) { x.classList.toggle("on", x === b); });
       SEARCH.root = b.dataset.root;
-      if (SEARCH.q) searchFiles();
+      if (SEARCH.q) searchFiles(true);
     });
   });
 
