@@ -776,7 +776,12 @@
         return { ok: true };
       }
       var data = {};
-      try { data = await res.json(); } catch (e) {}
+      try { data = await res.json(); } catch (e) { data = {}; }
+      // 이미지 없이 JSON 만 오는 경우(에이전트 dry-run 등)도 성공으로 본다.
+      if (res.ok && data && data.ok !== false) {
+        S.online = true;
+        return data;
+      }
       throw new Error(data.error || ("조작 실패 (HTTP " + res.status + ")"));
     } finally {
       if (timer) clearTimeout(timer);
@@ -1276,6 +1281,7 @@
 
   /* ------------------------------------------------------------ 인터넷 열기(주소·검색어) */
   var WEB = { engine: store.get("webengine", "naver") };
+  var webHintTimer = 0;
 
   function webEngineLabel() { return WEB.engine === "google" ? "구글" : "네이버"; }
 
@@ -1318,6 +1324,10 @@
       var opened = (r && r.url) || target.url;
       toast(target.kind === "search" ? "PC에서 " + webEngineLabel() + "로 \"" + target.query + "\" 검색을 열었어요" : "PC 브라우저로 열었어요");
       setText("webHint", opened.length > 42 ? opened.slice(0, 42) + "…" : opened);
+      clearTimeout(webHintTimer);
+      webHintTimer = setTimeout(function () {
+        setText("webHint", "주소는 새 탭 · 검색어는 " + webEngineLabel());
+      }, 6000);
     } catch (e) {
       toast(errText(e.message), true);
       $("webQuery").value = raw;
@@ -1674,6 +1684,7 @@
               .catch(function (e) { toast(e.message, true); });
           });
           acts.appendChild(dl);
+          acts.appendChild(up);
           acts.appendChild(op);
         }
         row.appendChild(nic);
@@ -2292,6 +2303,11 @@
     asideLog.scrollTop = asideLog.scrollHeight;
   }
 
+  function asideSecs(v) {
+    var n = Number(v) || 0;
+    return (n >= 10 ? Math.round(n) : Math.round(n * 10) / 10) + "초";
+  }
+
   function asideStatus(text, cls) {
     var el2 = $("asideNow");
     if (!text) { el2.style.display = "none"; el2.textContent = ""; return; }
@@ -2650,7 +2666,7 @@
       store.set("asidesession", aside.session);
       asideSessionLabel();
     }
-    var secs = (r.elapsed == null ? 0 : r.elapsed) + "초";
+    var secs = asideSecs(r.elapsed);
     if (r.running) {
       aside.running = true;
       asideStatus("실행 중 · " + secs + " · " + (r.permission || "guard") + (r.model ? " · " + r.model : ""), "");

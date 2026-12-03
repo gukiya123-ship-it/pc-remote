@@ -81,9 +81,9 @@ def test_html():
                  "typeLive", "asideRawBox"):
         check("요소 있음: " + need, ('id="%s"' % need) in html)
     check("상세 실행 로그가 details 안", '<details class="rawlog"' in html and "상세 실행 로그 보기" in html)
-    check("app.js 캐시 버스터 3.4.2", re.search(r"app\.js\?v=3\.4\.2", html) is not None)
+    check("app.js 캐시 버스터 3.4.3", 'app.js?v=3.4.3' in html)
     sw = open(os.path.join(ROOT, "sw.js"), encoding="utf-8").read()
-    check("sw.js 캐시 버전", "pc-remote-v3-4-2" in sw and "app.js?v=3.4.2" in sw)
+    check("sw.js 캐시 버전", "pc-remote-v3-4-3" in sw and "app.js?v=3.4.3" in sw)
     av = json.load(open(os.path.join(ROOT, "agent-version.json"), encoding="utf-8"))
     check("agent-version.json 3.4.0", av.get("version") == "3.4.0", av.get("version"))
     for token in ("muse-ember", "openai/gpt-5.6-sol", "anthropic/claude-sonnet-5.5", "google/gemini-3.0-pro"):
