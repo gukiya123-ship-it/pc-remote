@@ -94,7 +94,8 @@
       display:grid; grid-template-columns:minmax(0,1.35fr) minmax(390px,.85fr);
       gap:14px; align-items:start; max-width:1560px; margin:0 auto; padding:14px 16px 0;
     }
-    #pane-screen{display:flex !important; position:sticky; top:calc(102px + env(safe-area-inset-top))}
+    /* 화면 탭이 길어져(화면·패드·글자입력·AI) 고정하면 아래 카드에 닿을 수 없다. 그냥 흐르게 둔다. */
+    #pane-screen{display:flex !important}
     .panes{gap:14px}
     .panes .pane{display:flex !important}
     nav.tabs{position:sticky}
