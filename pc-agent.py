@@ -25,6 +25,12 @@ cloudflared 가 없으면 안내만 남기고 로컬 서버는 계속 돈다.
   - /sysinfo /windows /window_action /clipboard /files/list /files/open /quick /shell
   - 조작 직후 0.12초 뒤 새 화면을 같은 응답에 담음(2왕복 → 1왕복)
 
+3.4 (연결 유지 · 과부하 완화 · 파일·창 · 인터넷 열기)
+  - 터널: 끊기면 1~5초 만에 다시 켜고 새 주소를 바로 올린다. 공개 주소가 응답하지 않으면 cloudflared 를 자동 재시작
+  - /optimize: CPU·RAM 과부하 시 스스로 메모리 정리(백그라운드 워킹셋 + GC), 설정에서 켜기/끄기·지금 정리
+  - /open_url: 주소가 아니면 네이버·구글 검색으로 열기
+  - /windows: 닫히는 중·화면 밖 좀비 창 제외
+
 3.3 (어사이드 CLI 연동)
   - /aside/run    PC에 설치된 어사이드(aside.exe)에 지시를 넘겨 백그라운드 실행(job_id)
   - /aside/status 실행 상태 · 실시간 출력 · 세션 ID(ses_...) 조회(offset 으로 새 줄만)
@@ -58,7 +64,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
 APP_NAME = "pickle-pc-agent"
-VERSION = "3.3"
+VERSION = "3.4"
 PORT = 8765
 MAX_JPEG_BYTES = 170 * 1024  # 미니앱 응답 상한(192KB) 안쪽으로 유지
 
@@ -281,7 +287,7 @@ def find_cloudflared():
 
 
 class TunnelRunner(threading.Thread):
-    """cloudflared 퀵 터널을 띄우고, 주소가 뜨면 알리고, 끊기면 다시 띄운다."""
+    """cloudflared 퀵 터널을 띄우고, 주소가 뜨면 알리고, 끊기면 곧바로 다시 띄운다."""
 
     def __init__(self, local_url, on_url, stop_event):
         super().__init__(daemon=True, name="cloudflared")
@@ -290,6 +296,48 @@ class TunnelRunner(threading.Thread):
         self.stop_event = stop_event
         self.proc = None
         self.tail = []
+        self.watch = None
+
+    def _start_watch(self):
+        """터널 프로세스는 살아 있는데 공개 주소가 막혔을 때(흔한 끊김) 스스로 알아채고 재시작한다."""
+        if self.watch is not None and self.watch.is_alive():
+            return
+
+        def loop():
+            fails = 0
+            while not self.stop_event.wait(25):
+                if self.proc is None:
+                    fails = 0
+                    continue
+                url = TUNNEL.get("url") or ""
+                if not url or not TOKEN:
+                    continue
+                ok = False
+                try:
+                    req = urllib.request.Request(url + "/health", headers={"Authorization": "Bearer " + TOKEN})
+                    with urllib.request.urlopen(req, timeout=12) as resp:
+                        ok = 200 <= int(resp.status) < 300
+                except Exception:
+                    ok = False
+                if ok:
+                    fails = 0
+                    TUNNEL["last_error"] = ""
+                    continue
+                fails += 1
+                TUNNEL["last_error"] = "공개 주소 응답 없음(연속 {}회)".format(fails)
+                if fails >= 2:
+                    # 끊긴 터널은 살려 두지 않는다. 프로세스를 끝내면 run() 이 바로 다시 띄운다.
+                    log("[tunnel] 공개 주소가 {}회 응답하지 않아 cloudflared 를 다시 시작합니다.".format(fails))
+                    fails = 0
+                    proc = self.proc
+                    try:
+                        if proc is not None:
+                            proc.kill()
+                    except Exception:
+                        pass
+
+        self.watch = threading.Thread(target=loop, daemon=True, name="tunnel-watch")
+        self.watch.start()
 
     def _note(self, line):
         line = ANSI_RE.sub("", line).strip()
@@ -320,7 +368,7 @@ class TunnelRunner(threading.Thread):
                 self._note("[cloudflared] " + clean.strip()[:200])
 
     def run(self):
-        backoff = 5
+        backoff = 1
         while not self.stop_event.is_set():
             exe = find_cloudflared()
             TUNNEL["cloudflared"] = exe
@@ -361,7 +409,10 @@ class TunnelRunner(threading.Thread):
 
             TUNNEL["state"] = "starting"
             TUNNEL["last_error"] = ""
+            self._start_watch()
             self._pump()
+            if TUNNEL.get("url"):
+                backoff = 1  # 한 번 붙었던 터널이면 다시 빨리 켠다
             try:
                 self.proc.wait(timeout=8)
             except subprocess.TimeoutExpired:
@@ -381,7 +432,7 @@ class TunnelRunner(threading.Thread):
                 log("          마지막 출력:", why[:200])
             if self.stop_event.wait(backoff):
                 return
-            backoff = min(60, backoff * 2)
+            backoff = min(5, backoff + 1)
 
 
 def on_tunnel_url(url):
@@ -870,12 +921,23 @@ def set_clipboard_text(text):
     return "ctypes"
 
 
-def do_type(text, enter=False):
+def do_type(text, enter=False, plain=False):
     if DRY_RUN:
         return {"ok": True, "dry_run": True, "chars": len(str(text)), "enter": bool(enter)}
     pyautogui = _pyautogui()
     text = str(text)
     method = ""
+    # 실시간 입력(한 글자씩)은 ASCII 면 클립보드 대신 바로 타이핑해 지연을 줄인다.
+    if plain and text and all(ord(ch) < 128 for ch in text):
+        try:
+            pyautogui.write(text, interval=0.01)
+            method = "write"
+            if enter:
+                time.sleep(0.05)
+                pyautogui.press("enter")
+            return {"ok": True, "chars": len(text), "enter": bool(enter), "method": method}
+        except Exception as exc:
+            log("바로 타이핑 실패, 클립보드로 대신합니다:", exc)
     try:
         method = set_clipboard_text(text)
         time.sleep(0.06)
@@ -1591,7 +1653,189 @@ def sys_info():
         "window": active_window(),
         "screen": screen_size(),
         "monitors": _monitor_count(),
+        "optimize": optimize_status(),
     }
+
+
+# ------------------------------------------------------- 과부하 완화(/optimize)
+# CPU·RAM 이 오래 높으면 스스로 메모리를 정리한다. 사용자가 쓰는 앱은 강제로 끄지 않는다.
+OPTIMIZE = {
+    "auto": True,
+    "busy": False,
+    "last_at": 0.0,
+    "last_reason": "",
+    "last_summary": "",
+    "last_freed_mb": 0.0,
+    "runs": 0,
+    "history": [],
+}
+OPTIMIZE_LOCK = threading.Lock()
+OVERLOAD = {"cpu": 85.0, "ram": 88.0, "cooldown": 300.0, "last": 0.0}
+# 과부하 동안에는 화면 전송 속도를 잠시 낮춰 에이전트 자체 부하를 줄인다.
+CAPTURE = {"slow_until": 0.0, "slow_factor": 0.5}
+
+
+def _trim_working_sets():
+    """백그라운드 프로세스의 워킹셋을 비운다(강제 종료 아님). 포그라운드 앱·시스템은 건너뛴다."""
+    if os.name != "nt":
+        return {"ok": False, "trimmed": 0, "skipped": 0, "failed": 0, "reason": "Windows 에서만 지원합니다."}
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        psapi = ctypes.WinDLL("psapi", use_last_error=True)
+
+        psapi.EnumProcesses.argtypes = [
+            ctypes.POINTER(wintypes.DWORD), wintypes.DWORD, ctypes.POINTER(wintypes.DWORD)
+        ]
+        psapi.EnumProcesses.restype = wintypes.BOOL
+        psapi.EmptyWorkingSet.argtypes = [wintypes.HANDLE]
+        psapi.EmptyWorkingSet.restype = wintypes.BOOL
+        k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        k32.OpenProcess.restype = wintypes.HANDLE
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        k32.GetForegroundWindow.restype = wintypes.HWND
+        k32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+
+        fore_pid = wintypes.DWORD(0)
+        try:
+            k32.GetWindowThreadProcessId(k32.GetForegroundWindow(), ctypes.byref(fore_pid))
+        except Exception:
+            fore_pid = wintypes.DWORD(0)
+        skip = {0, 4, os.getpid(), int(fore_pid.value or 0)}
+
+        count = 4096
+        arr = (wintypes.DWORD * count)()
+        need = wintypes.DWORD(0)
+        if not psapi.EnumProcesses(arr, ctypes.sizeof(arr), ctypes.byref(need)):
+            raise OSError("프로세스 목록을 읽지 못했습니다.")
+        total = min(count, int(need.value // ctypes.sizeof(wintypes.DWORD)))
+        access = 0x1000 | 0x0100  # PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SET_QUOTA
+        trimmed = skipped = failed = 0
+        for pid in list(arr[:total]):
+            if pid in skip:
+                skipped += 1
+                continue
+            handle = k32.OpenProcess(access, False, pid)
+            if not handle:
+                failed += 1
+                continue
+            try:
+                if psapi.EmptyWorkingSet(handle):
+                    trimmed += 1
+                else:
+                    failed += 1
+            finally:
+                k32.CloseHandle(handle)
+        return {"ok": True, "trimmed": trimmed, "skipped": skipped, "failed": failed}
+    except Exception as exc:
+        return {"ok": False, "trimmed": 0, "skipped": 0, "failed": 0, "reason": "{}".format(exc)}
+
+
+def optimize_status():
+    with OPTIMIZE_LOCK:
+        last = float(OPTIMIZE["last_at"] or 0)
+        return {
+            "auto": bool(OPTIMIZE["auto"]),
+            "busy": bool(OPTIMIZE["busy"]),
+            "last_at": last,
+            "last_at_text": datetime.fromtimestamp(last, KST).strftime("%m/%d %H:%M") if last else "",
+            "last_reason": OPTIMIZE["last_reason"],
+            "last_summary": OPTIMIZE["last_summary"],
+            "freed_mb": OPTIMIZE["last_freed_mb"],
+            "runs": OPTIMIZE["runs"],
+            "history": list(OPTIMIZE["history"][-6:]),
+            "thresholds": {"cpu": OVERLOAD["cpu"], "ram": OVERLOAD["ram"]},
+            "slow_until": CAPTURE["slow_until"],
+        }
+
+
+def optimize_memory(reason="manual", slow_capture=False):
+    """GC + 백그라운드 프로세스 워킹셋 정리. 실행 전후 RAM 을 비교해 기록한다."""
+    with OPTIMIZE_LOCK:
+        if OPTIMIZE["busy"]:
+            return {"ok": False, "error": "정리가 이미 진행 중입니다."}
+        OPTIMIZE["busy"] = True
+    try:
+        import gc as _gc
+
+        before = _ram_info() or {}
+        _gc.collect()
+        trim = _trim_working_sets()
+        after = _ram_info() or {}
+        freed = round(max(0.0, float(after.get("free_gb", 0) or 0) - float(before.get("free_gb", 0) or 0)), 2)
+        trimmed = int(trim.get("trimmed", 0) or 0)
+        if trim.get("ok"):
+            summary = "{}MB 확보 · 프로세스 {}개 정리".format(int(round(freed * 1024)), trimmed)
+        else:
+            summary = "{}MB 확보 · {}".format(int(round(freed * 1024)), trim.get("reason") or "일부만 정리")
+        now = time.time()
+        entry = {
+            "time": datetime.fromtimestamp(now, KST).strftime("%m/%d %H:%M:%S"),
+            "reason": reason,
+            "summary": summary,
+            "ram": after.get("percent"),
+            "cpu": _cpu_percent(),
+        }
+        with OPTIMIZE_LOCK:
+            OPTIMIZE["last_at"] = now
+            OPTIMIZE["last_reason"] = reason
+            OPTIMIZE["last_summary"] = summary
+            OPTIMIZE["last_freed_mb"] = int(round(freed * 1024))
+            OPTIMIZE["runs"] = int(OPTIMIZE["runs"]) + 1
+            OPTIMIZE["history"].append(entry)
+            del OPTIMIZE["history"][:-12]
+        if slow_capture:
+            CAPTURE["slow_until"] = now + 60
+        log("[optimize] {} · {}".format(reason, summary))
+        return {
+            "ok": True,
+            "reason": reason,
+            "summary": summary,
+            "freed_mb": int(round(freed * 1024)),
+            "trimmed": trimmed,
+            "trim": trim,
+            "ram": after,
+            "optimize": optimize_status(),
+        }
+    finally:
+        with OPTIMIZE_LOCK:
+            OPTIMIZE["busy"] = False
+
+
+def set_optimize_auto(enabled):
+    with OPTIMIZE_LOCK:
+        OPTIMIZE["auto"] = bool(enabled)
+    return optimize_status()
+
+
+def overload_guard(stop_event):
+    """20초마다 CPU·RAM 을 보고, 두 번 연속 과부하면 스스로 정리한다(5분 쿨다운)."""
+    hot = 0
+    while not stop_event.wait(20):
+        try:
+            cpu = _cpu_percent()
+            ram = (_ram_info() or {}).get("percent")
+        except Exception:
+            continue
+        cpu_hot = cpu is not None and float(cpu) >= OVERLOAD["cpu"]
+        ram_hot = ram is not None and float(ram) >= OVERLOAD["ram"]
+        if not (cpu_hot or ram_hot):
+            hot = 0
+            continue
+        hot += 1
+        if hot < 2 or not OPTIMIZE["auto"]:
+            continue
+        if time.time() - OVERLOAD["last"] < OVERLOAD["cooldown"]:
+            continue
+        OVERLOAD["last"] = time.time()
+        hot = 0
+        why = ("CPU {}%".format(cpu) if cpu_hot else "RAM {}%".format(ram))
+        try:
+            optimize_memory("자동 · " + why + " 과부하", slow_capture=True)
+        except Exception as exc:
+            log("[optimize] 자동 정리 실패:", exc)
 
 
 # ------------------------------------------------------------------ 창 목록/조작
@@ -1634,6 +1878,17 @@ def list_windows(limit=80):
             if not title or title.lower() in WINDOW_SKIP_TITLES:
                 return True
             pid = _window_pid(hwnd)
+            if not pid:
+                return True
+            # 닫히는 중이거나 화면 밖으로 나간 좀비 창은 목록에서 빼 준다.
+            try:
+                rect = wintypes.RECT()
+                if not u32.GetWindowRect(hwnd, ctypes.byref(rect)):
+                    return True
+                if rect.right - rect.left <= 0 or rect.bottom - rect.top <= 0:
+                    return True
+            except Exception:
+                pass
             proc = _proc_name(pid)
             items.append(
                 {
@@ -2111,15 +2366,37 @@ def do_quick(cmd):
 URL_RE = re.compile(r"^https?://[^\s<>\"']{4,2000}$", re.I)
 
 
-def do_open_url(url):
-    """PC 기본 브라우저로 URL 을 연다(단축 버튼용)."""
-    url = str(url or "").strip()
-    if not URL_RE.match(url):
-        raise ValueError("주소는 http:// 또는 https:// 로 시작해야 합니다.")
+def do_open_url(url, engine="naver"):
+    """PC 기본 브라우저로 연다. http(s) 주소면 그대로, 아니면 검색어로 검색 결과를 새 탭에 연다."""
+    target, kind, query = open_target(url, engine)
     if DRY_RUN:
-        return {"ok": True, "dry_run": True, "url": url}
-    ok = webbrowser.open(url, new=2)
-    return {"ok": bool(ok), "opened": bool(ok), "url": url}
+        return {"ok": True, "dry_run": True, "url": target, "kind": kind, "query": query}
+    ok = webbrowser.open(target, new=2)
+    return {"ok": bool(ok), "opened": bool(ok), "url": target, "kind": kind, "query": query}
+
+
+SEARCH_ENGINES = {
+    "naver": "https://search.naver.com/search.naver?ie=utf-8&query={}",
+    "google": "https://www.google.com/search?q={}",
+}
+BARE_DOMAIN_RE = re.compile(r"^[^\s가-힣]+\.[A-Za-z]{2,}(/\S*)?$")
+
+
+def open_target(value, engine="naver"):
+    """입력이 주소면 (url, 'url', ''), 아니면 (검색 URL, 'search', 검색어)."""
+    raw = str(value or "").strip()
+    if not raw:
+        raise ValueError("주소나 검색어를 입력해 주세요.")
+    if len(raw) > 2000:
+        raise ValueError("입력이 너무 깁니다(2000자).")
+    if URL_RE.match(raw):
+        return raw, "url", ""
+    if BARE_DOMAIN_RE.match(raw):
+        return "https://" + raw, "url", ""
+    key = str(engine or "naver").strip().lower()
+    if key not in SEARCH_ENGINES:
+        key = "naver"
+    return SEARCH_ENGINES[key].format(urllib.parse.quote(raw)), "search", raw
 
 
 # ------------------------------------------------------------------ 셸
@@ -2213,7 +2490,7 @@ def perform_action(body):
             raise ValueError("입력할 내용이 없습니다.")
         if len(text) > 4000:
             raise ValueError("입력이 너무 깁니다(4000자).")
-        return do_type(text, bool(body.get("enter")))
+        return do_type(text, bool(body.get("enter")), bool(body.get("plain")))
     if kind == "hotkey":
         keys = body.get("keys") or []
         if isinstance(keys, str):
@@ -2223,7 +2500,17 @@ def perform_action(body):
         key = str(body.get("key") or body.get("keys") or "").strip()
         if not key:
             raise ValueError("key 가 비어 있습니다.")
-        return do_hotkey([key])
+        try:
+            count = max(1, min(200, int(body.get("count") or 1)))
+        except (TypeError, ValueError):
+            count = 1
+        out = None
+        for _ in range(count):
+            out = do_hotkey([key])
+        if out is None:
+            out = {"ok": True, "keys": [key.lower()], "count": count}
+        out["count"] = count
+        return out
     if kind == "quick":
         return do_quick(body.get("cmd") or body.get("name"))
     if kind == "window_action":
@@ -2434,7 +2721,7 @@ def serve_websocket(h):
     last_stat = 0.0
     while not state["stop"].is_set():
         now = time.time()
-        gap = 1.0 / max(0.5, float(state["fps"]))
+        gap = 1.0 / max(0.5, float(state["fps"]) * (CAPTURE["slow_factor"] if CAPTURE["slow_until"] > now else 1.0))
         if state["paused"] and not state["dirty"].is_set():
             time.sleep(0.05)
             continue
@@ -2602,7 +2889,7 @@ def serve_file_raw(h, query):
 
 
 # ------------------------------------------------------------------ 자기 업데이트
-AGENT_VERSION = "3.3.0"
+AGENT_VERSION = "3.4.0"
 UPDATE_BASE = os.environ.get(
     "PC_AGENT_UPDATE_BASE", "https://gukiya123-ship-it.github.io/pc-remote"
 ).rstrip("/")
@@ -3653,7 +3940,7 @@ class Handler(BaseHTTPRequestHandler):
                     "screen": {"w": size.get("w", 0), "h": size.get("h", 0)},
                     "downloads": downloads_dir(),
                     "upload_dir": downloads_dir(),
-                    "caps": ["sysinfo", "windows", "clipboard", "files", "files_search", "quick", "shell", "open_url", "screenshot", "action_shot", "ws", "frame", "raw_upload", "raw_download", "ai", "ai_unlimited_steps", "aside"],
+                    "caps": ["sysinfo", "windows", "windows_close", "clipboard", "files", "files_search", "quick", "shell", "open_url", "open_search", "optimize", "screenshot", "action_shot", "ws", "frame", "raw_upload", "raw_download", "ai", "ai_unlimited_steps", "aside"],
                     "aside": aside_info(),
                     "modes": sorted(MODE_PRESETS.keys()),
                     "agent_version": AGENT_VERSION,
@@ -3829,6 +4116,9 @@ class Handler(BaseHTTPRequestHandler):
 
         if path == "/sysinfo":
             return self._json(sys_info())
+
+        if path == "/optimize":
+            return self._json({"ok": True, "optimize": optimize_status()})
 
         if path == "/windows":
             try:
@@ -4011,7 +4301,7 @@ class Handler(BaseHTTPRequestHandler):
             elif path == "/scroll":
                 result = do_scroll(body.get("dy", 0), body.get("rx"), body.get("ry"))
             elif path == "/type":
-                result = do_type(body.get("text", ""), bool(body.get("enter")))
+                result = do_type(body.get("text", ""), bool(body.get("enter")), bool(body.get("plain")))
             elif path == "/hotkey":
                 result = do_hotkey(body.get("keys") or [])
             elif path == "/key":
@@ -4030,7 +4320,22 @@ class Handler(BaseHTTPRequestHandler):
             elif path == "/quick":
                 result = do_quick(body.get("cmd") or body.get("action"))
             elif path == "/open_url":
-                result = do_open_url(body.get("url") or body.get("cmd"))
+                result = do_open_url(
+                    body.get("url") or body.get("cmd"), body.get("engine") or "naver"
+                )
+            elif path == "/optimize":
+                action = str(body.get("action") or "run").strip().lower()
+                if action in ("auto", "toggle"):
+                    auto = body.get("auto")
+                    if auto is None:
+                        auto = not optimize_status()["auto"]
+                    return self._json({"ok": True, "optimize": set_optimize_auto(bool(auto))})
+                if action in ("run", "now"):
+                    res = optimize_memory(str(body.get("reason") or "사용자 요청"))
+                    if not res.get("ok"):
+                        return self._fail(409, res.get("error") or "정리를 시작하지 못했습니다.")
+                    return self._json(res)
+                return self._fail(400, "action 은 run 또는 auto 입니다.")
             elif path == "/shell":
                 result = do_shell(
                     body.get("cmd"), body.get("shell") or "cmd", body.get("timeout") or 8
@@ -4232,6 +4537,8 @@ def main():
         threading.Thread(target=heartbeat_loop, args=(stop_event,), daemon=True, name="sync").start()
     if not args.no_update:
         threading.Thread(target=update_loop, args=(stop_event,), daemon=True, name="update").start()
+    # CPU·RAM 과부하 자동 완화(설정 탭에서 끄고 켤 수 있다).
+    threading.Thread(target=overload_guard, args=(stop_event,), daemon=True, name="optimize").start()
 
     try:
         server.serve_forever()

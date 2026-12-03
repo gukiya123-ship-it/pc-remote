@@ -278,6 +278,7 @@
   .item .act{display:flex;gap:5px;flex:0 0 auto}
   .item.min .t{opacity:.62}
   .item.fore{border-color:color-mix(in srgb,var(--accent) 50%,var(--line));background:color-mix(in srgb,var(--accent) 8%,var(--card2))}
+  .item.gone{opacity:0;transform:translateY(-4px);transition:opacity .12s,transform .12s}
   .item .tag{font-size:10px;font-weight:800;padding:2px 6px;border-radius:6px;background:var(--line);color:var(--muted)}
   .item .tag.on{background:var(--ok-bg);color:var(--ok)}
   .empty{padding:18px 10px;text-align:center;color:var(--muted);font-size:12.5px}
@@ -320,6 +321,31 @@
   .aside-line.head{color:var(--ink);font-weight:700}
   .aside-line.warn{color:var(--warn)}
   .aside-line.err{color:var(--err)}
+
+  /* ---------- 어사이드 대화(말풍선) ---------- */
+  .aside-chat{display:flex;flex-direction:column;gap:8px;margin-top:10px;max-height:min(56vh,520px);overflow:auto;overscroll-behavior:contain;padding:2px 2px 4px}
+  .aside-empty{font-size:12px;color:var(--muted);text-align:center;padding:14px 8px;line-height:1.5}
+  .msg{display:flex;flex-direction:column;max-width:90%}
+  .msg.me{align-self:flex-end;align-items:flex-end}
+  .msg.ai{align-self:flex-start;align-items:flex-start}
+  .msg .bubble{padding:9px 12px;border-radius:14px;font-size:13.5px;line-height:1.5;white-space:pre-wrap;word-break:break-word;border:1px solid transparent;max-width:100%}
+  .msg.me .bubble{background:var(--accent);color:var(--accent-ink);border-bottom-right-radius:5px}
+  .msg.ai .bubble{background:var(--card2);color:var(--ink);border-color:var(--line);border-bottom-left-radius:5px}
+  .msg.ai.run .bubble{border-color:color-mix(in srgb,var(--accent) 45%,var(--line))}
+  .msg.ai.ok .bubble{border-color:color-mix(in srgb,var(--ok) 35%,var(--line))}
+  .msg.ai.stop .bubble{background:var(--warn-bg);color:var(--warn);border-color:color-mix(in srgb,var(--warn) 40%,var(--line))}
+  .msg.ai.err .bubble{background:var(--err-bg);color:var(--err);border-color:color-mix(in srgb,var(--err) 40%,var(--line))}
+  .msg .meta{font-size:10.5px;color:var(--muted);margin:3px 4px 0;font-variant-numeric:tabular-nums}
+  .msg .meta b{font-weight:800}
+  .msg .bubble .spin{vertical-align:0;margin-right:5px}
+  .chat-bar{margin-top:8px}
+  .rawlog{margin-top:12px;border:1px solid var(--line);border-radius:11px;background:var(--card2);overflow:hidden}
+  .rawlog>summary{list-style:none;cursor:pointer;padding:9px 11px;font-size:12px;font-weight:700;color:var(--muted);display:flex;align-items:center;gap:6px}
+  .rawlog>summary::-webkit-details-marker{display:none}
+  .rawlog>summary::after{content:"▾";margin-left:auto;font-size:10px;color:var(--muted)}
+  .rawlog[open]>summary::after{content:"▴"}
+  .rawlog[open]>summary{border-bottom:1px solid var(--line)}
+  .rawlog .ai-log{margin:0;padding:9px 11px;max-height:260px}
   .ai-item{border:1px solid var(--line);border-radius:10px;padding:8px 9px;background:var(--card2);font-size:12.5px}
   .ai-item .head{display:flex;gap:6px;align-items:baseline}
   .ai-item .n{font-weight:800;font-size:10.5px;color:var(--muted);font-family:var(--mono)}
@@ -362,6 +388,10 @@
   .kv{display:flex;justify-content:space-between;gap:10px;font-size:12px;padding:6px 0;border-bottom:1px dashed var(--line)}
   .kv:last-child{border-bottom:0}
   .kv b{font-weight:700;font-variant-numeric:tabular-nums}
+  .optbox{margin-top:10px;padding:9px 10px;border:1px solid var(--line);border-radius:10px;background:var(--card2)}
+  .optline{display:flex;align-items:center;gap:8px;font-size:12px;color:var(--muted)}
+  .optline b{color:var(--ink);font-size:12px;font-weight:700;flex:1;min-width:0}
+  .optbox .diaglog{max-height:120px;margin-top:7px;font-size:11px}
 
   /* ---------- 바로가기 ---------- */
   .shortcuts{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px}
@@ -529,13 +559,16 @@
 
     <!-- ③ 글자입력 -->
     <div class="card">
-      <h2>⌨️ 글자 입력</h2>
+      <h2>⌨️ 글자 입력 <span class="sub" id="typeHint">실시간 입력 켜짐</span></h2>
       <input type="text" id="typeText" placeholder="PC에 입력할 내용 (한글 OK)" autocomplete="off">
       <div class="row" style="margin-top:8px">
         <button class="primary" id="btnType">입력</button>
         <button id="btnTypeEnter">입력 + Enter</button>
         <span class="hint">한글은 클립보드로 붙여넣어 입력해요.</span>
       </div>
+      <label class="hint" style="display:inline-flex;gap:6px;align-items:center;cursor:pointer;margin-top:8px">
+        <input type="checkbox" id="typeLive" checked style="width:auto;margin:0"> 실시간 입력(치는 대로 PC에 바로)
+      </label>
     </div>
 
     <!-- ④ AI 자동조작 -->
@@ -579,7 +612,36 @@
             <button data-perm="full-access">전체 허용</button>
           </div>
         </div>
-        <input type="text" id="asideModel" placeholder="모델 (비우면 어사이드 기본 설정)" style="margin-top:8px" autocomplete="off" spellcheck="false">
+        <select id="asideModelSel" aria-label="어사이드 모델" style="margin-top:8px">
+          <option value="">어사이드 기본 설정 사용</option>
+          <optgroup label="기본">
+            <option value="muse-ember">muse-ember (기본)</option>
+          </optgroup>
+          <optgroup label="OpenAI">
+            <option value="openai/gpt-5.6-sol">openai/gpt-5.6-sol (최신)</option>
+            <option value="openai/gpt-5.5">openai/gpt-5.5</option>
+            <option value="openai/gpt-4o">openai/gpt-4o</option>
+            <option value="openai/gpt-4.1-mini">openai/gpt-4.1-mini</option>
+          </optgroup>
+          <optgroup label="Anthropic">
+            <option value="anthropic/claude-sonnet-5.5">anthropic/claude-sonnet-5.5</option>
+            <option value="anthropic/claude-opus-5.5">anthropic/claude-opus-5.5</option>
+            <option value="anthropic/claude-haiku-5.5">anthropic/claude-haiku-5.5 (빠름)</option>
+          </optgroup>
+          <optgroup label="Google">
+            <option value="google/gemini-3.0-pro">google/gemini-3.0-pro</option>
+            <option value="google/gemini-2.5-pro">google/gemini-2.5-pro</option>
+            <option value="google/gemini-2.5-flash">google/gemini-2.5-flash (빠름)</option>
+          </optgroup>
+          <optgroup label="치퍼 모델">
+            <option value="claude-haiku-5.5">claude-haiku-5.5</option>
+            <option value="claude-sonnet-5.5">claude-sonnet-5.5</option>
+            <option value="gpt-5.4-mini-fast">gpt-5.4-mini-fast</option>
+            <option value="gemini-3.8-flash">gemini-3.8-flash</option>
+          </optgroup>
+          <option value="__custom">직접 입력…</option>
+        </select>
+        <input type="text" id="asideModel" class="hide" placeholder="모델 ID 직접 입력 (예: openai/gpt-5.6-sol)" style="margin-top:7px" autocomplete="off" spellcheck="false">
         <label class="hint" style="display:inline-flex;gap:6px;align-items:center;cursor:pointer;margin-top:9px">
           <input type="checkbox" id="asideResume" style="width:auto;margin:0"> 이어서 지시
           <span class="mono" id="asideSession">세션 없음</span>
@@ -589,8 +651,17 @@
           <button id="btnAsideStop" disabled>중지</button>
         </div>
         <div class="statusline" id="asideNow" style="display:none"></div>
-        <p class="hint" style="margin:8px 0 0">어사이드 CLI에 지시를 넘기면 어사이드에 연결된 모델이 PC를 직접 조작해요. 출력은 아래에 실시간으로 쌓이고, [전체 허용]은 확인 없이 실행하는 모드예요.</p>
-        <div class="ai-log" id="asideLog"></div>
+        <div class="row tight chat-bar">
+          <button class="small primary" id="btnAsideNewChat">＋ 새 대화</button>
+          <span class="hint" id="asideChatHint">지시와 답변이 말풍선으로 쌓여요</span>
+          <button class="small" id="btnAsideChatClear" style="margin-left:auto">대화 비우기</button>
+        </div>
+        <div class="aside-chat" id="asideChat" role="group" aria-label="어사이드 대화"></div>
+        <p class="hint" style="margin:8px 0 0">어사이드 CLI에 지시를 넘기면 어사이드에 연결된 모델이 PC를 직접 조작해요. 답변은 위 대화에 말풍선으로 남고, 실행 중 화면 출력은 아래 [상세 실행 로그 보기]에 접어 두었어요. [전체 허용]은 확인 없이 실행하는 모드예요.</p>
+        <details class="rawlog" id="asideRawBox">
+          <summary>상세 실행 로그 보기</summary>
+          <div class="ai-log" id="asideLog"></div>
+        </details>
       </div>
     </div>
 
@@ -605,7 +676,7 @@
         </h2>
         <div class="list" id="winList"><div class="empty">불러오는 중…</div></div>
       </div>
-      <p class="hint">전환을 누르면 그 창이 맨 앞으로 와요. 닫기는 한 번 더 확인해요.</p>
+      <p class="hint">전환을 누르면 그 창이 맨 앞으로 와요. 닫기는 확인 없이 바로 닫고 목록에서 즉시 지워요.</p>
     </section>
 
     <!-- ================= 파일 ================= -->
@@ -632,6 +703,7 @@
         <h2>🔍 PC 파일 검색 <span class="sub" id="searchCount">–</span></h2>
         <div class="row">
           <input type="text" id="fileSearchInput" placeholder="파일 이름 일부 (예: 견적서, report)" autocomplete="off" spellcheck="false" style="flex:1 1 180px;min-width:0">
+          <button class="small" id="btnSearchClear" aria-label="검색어 지우기" title="검색어 지우기">×</button>
           <button class="primary" id="btnFileSearch">검색</button>
         </div>
         <div class="row tight" style="margin-top:7px">
@@ -644,7 +716,7 @@
           </div>
         </div>
         <div class="list" id="searchList" style="margin-top:9px"></div>
-        <p class="hint" style="margin:8px 0 0">이름 일부로 찾아요. 결과에서 바로 받거나 그 폴더를 열 수 있어요.</p>
+        <p class="hint" style="margin:8px 0 0">이름 일부로 찾아요. 결과에서 바로 받거나 그 폴더를 열 수 있어요. 새로 검색하면 이전 결과는 사라져요.</p>
       </div>
 
       <div class="card">
@@ -684,6 +756,22 @@
         </div>
       </div>
 
+
+      <div class="card">
+        <h2>🌐 인터넷 열기 <span class="sub">PC 브라우저로 바로</span></h2>
+        <div class="row">
+          <input type="text" id="webQuery" placeholder="주소(naver.com) 또는 검색어 (예: 오늘 서울 날씨)" autocomplete="off" spellcheck="false" autocapitalize="off" style="flex:1 1 180px;min-width:0">
+          <button class="primary" id="btnWebOpen">열기</button>
+        </div>
+        <div class="row tight" style="margin-top:7px">
+          <span class="hint">검색</span>
+          <div class="seg" id="webEngineSeg" role="group" aria-label="검색 엔진">
+            <button data-engine="naver" class="on">네이버</button>
+            <button data-engine="google">구글</button>
+          </div>
+          <span class="hint" id="webHint">주소는 새 탭으로 열려요</span>
+        </div>
+      </div>
 
       <div class="card">
         <h2>🔊 볼륨·미디어</h2>
@@ -767,6 +855,14 @@
           <div class="chip" id="chipWin"><span class="lbl">활성 창</span><b id="vWin" style="font-size:12px;line-height:1.25;white-space:normal">–</b><span class="txt" id="tWin">–</span></div>
         </div>
         <div class="hostline" id="hostLine"><span>PC에 연결하는 중…</span></div>
+        <div class="optbox">
+          <div class="optline"><b id="optState">자동 정리 확인 중…</b><button class="small" id="btnOptAuto">자동 정리 끄기</button></div>
+          <div class="row tight" style="margin-top:7px">
+            <button class="primary small" id="btnOptimize">지금 메모리·CPU 정리</button>
+            <span class="hint" id="optFreed"></span>
+          </div>
+          <div class="diaglog hide" id="optLog"></div>
+        </div>
       </div>
 
       <div class="card">
@@ -836,6 +932,6 @@
 </main>
 
 <div class="toast" id="toast"></div>
-<script src="./app.js?v=3.4.0"></script>
+<script src="./app.js?v=3.4.2"></script>
 </body>
 </html>

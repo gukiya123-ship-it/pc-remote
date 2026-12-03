@@ -10,6 +10,7 @@
   var AI_MODELS_URL = "https://api.cheaperinference.com/v1/models";
 
   var FALLBACK_MODELS = [
+    "muse-ember",
     "claude-haiku-5.5", "claude-sonnet-5.5", "claude-opus-5.5-fast",
     "gpt-4o-mini", "gpt-4.1-mini-fast", "gpt-5.4-mini-fast",
     "gpt-6.2-sol-fast", "gpt-6.2-astra-fast",
@@ -33,7 +34,7 @@
     fps: Number(store.get("fps", "1.7")),
     tap: store.get("tap", "left"),
     padSens: Math.min(4, Math.max(1, Number(store.get("sens", "2.2")) || 2.2)),
-    model: store.get("model", "claude-haiku-5.5"),
+    model: store.get("model", "muse-ember"),
     zoom: 1,
     ws: null,
     wsReady: false,
@@ -183,6 +184,31 @@
     return url;
   }
 
+  // 끊긴 사이 PC 터널 주소가 바뀌었는지 주소 저장소를 다시 본다(연속 조회는 2.5초에 한 번).
+  var endpointAt = 0, endpointBusy = false;
+  async function refreshEndpoint() {
+    if (endpointBusy) return false;
+    var now = Date.now();
+    if (now - endpointAt < 2500) return false;
+    endpointAt = now;
+    endpointBusy = true;
+    try {
+      var url = await fetchEndpoint();
+      if (url && url !== S.url) {
+        S.url = url;
+        store.set("url", url);
+        setText("infoUrl", url);
+        closeWS();
+        return true;
+      }
+    } catch (e) {
+      // 주소 저장소도 못 읽으면 그냥 다시 붙어 본다.
+    } finally {
+      endpointBusy = false;
+    }
+    return false;
+  }
+
   async function health() {
     var h = await api("/health", { timeout: 7000 });
     S.health = h;
@@ -263,15 +289,18 @@
     }
   }
 
+  // 끊기면 2~5초 간격으로 계속 다시 붙는다. 포기하지 않고, 매번 새 터널 주소도 확인한다.
+  var RECONNECT_STEPS = [1500, 2000, 2500, 3000, 3500, 4000, 5000];
   function scheduleReconnect() {
     clearTimeout(S.reconnectTimer);
-    var steps = [1200, 2500, 5000, 9000, 15000, 22000];
-    var wait = steps[Math.min(S.reconnectStep, steps.length - 1)];
+    var wait = RECONNECT_STEPS[Math.min(S.reconnectStep, RECONNECT_STEPS.length - 1)];
     S.reconnectStep += 1;
-    S.reconnectTimer = setTimeout(function () {
+    S.reconnectTimer = setTimeout(async function () {
+      S.reconnectTimer = 0;
       if (document.hidden) { scheduleReconnect(); return; }
+      await refreshEndpoint();
       connect();
-    }, wait);
+    }, Math.max(1000, Math.min(5000, wait)));
   }
 
   /* ------------------------------------------------------------ WebSocket */
@@ -305,8 +334,9 @@
       stopPing();
       S.wsFails = (S.wsFails || 0) + 1;
       if (S.online) startHttpLoop();
-      if (S.wsFails < 3) scheduleReconnect();
-      else setPill("HTTP 모드", "warn");
+      if (S.wsFails >= 3) setPill("HTTP 모드 · 재연결 중", "warn");
+      // 직통이 끊겨도 HTTP 로 화면을 계속 받으면서 계속 다시 붙는다.
+      scheduleReconnect();
     };
     ws.onerror = function () {};
   }
@@ -527,6 +557,8 @@
       $("hostLine").innerHTML = parts.filter(Boolean).map(function (p) { return "<span>" + esc(p) + "</span>"; }).join("<span>·</span>");
       setText("dashAge", "LIVE");
     }
+    if (info.optimize) renderOpt(info.optimize);
+    if (info.ram && Number(info.ram.percent) >= 88) setText("optFreed", "RAM " + info.ram.percent + "% · 정리를 권해요");
   }
 
   async function loadSysinfo() {
@@ -539,6 +571,61 @@
       // 상태 조회 실패는 연결 끊김으로 단정하지 않는다(프레임이 오고 있으면 살아 있는 것).
     }
   }
+
+  /* ---- 과부하 자동 완화 ---- */
+  var OPT = { auto: true };
+
+  function renderOpt(o) {
+    if (!o) return;
+    OPT.auto = !!o.auto;
+    setText("optState", (o.auto ? "자동 정리 켜짐" : "자동 정리 꺼짐") +
+      (o.last_at_text ? " · 마지막 " + o.last_at_text : " · 기록 없음") +
+      (o.runs ? " · " + o.runs + "회" : ""));
+    $("btnOptAuto").textContent = o.auto ? "자동 정리 끄기" : "자동 정리 켜기";
+    setText("optFreed", o.busy ? "정리 중…" : (o.last_summary || ""));
+    var log = $("optLog");
+    var rows = (o.history || []).slice(-4).reverse();
+    if (rows.length) {
+      log.classList.remove("hide");
+      log.textContent = rows.map(function (h) {
+        return h.time + " · " + h.reason + " · " + h.summary + (h.ram == null ? "" : " · RAM " + h.ram + "%");
+      }).join("\n");
+    } else {
+      log.classList.add("hide");
+      log.textContent = "";
+    }
+  }
+
+  async function optimizeNow() {
+    if (!S.url) { toast("PC에 연결해 주세요.", true); return; }
+    var btn = $("btnOptimize");
+    btn.disabled = true;
+    btn.textContent = "정리하는 중…";
+    try {
+      var r = await api("/optimize", { method: "POST", timeout: 25000, body: { action: "run", reason: "지금 정리" } });
+      renderOpt(r.optimize);
+      toast("정리했어요 · " + (r.summary || ""));
+      loadSysinfo();
+    } catch (e) {
+      toast(errText(e.message), true);
+    }
+    btn.disabled = false;
+    btn.textContent = "지금 메모리·CPU 정리";
+  }
+
+  async function toggleOptAuto() {
+    if (!S.url) { toast("PC에 연결해 주세요.", true); return; }
+    try {
+      var r = await api("/optimize", { method: "POST", timeout: 12000, body: { action: "auto", auto: !OPT.auto } });
+      renderOpt(r.optimize);
+      toast(OPT.auto ? "자동 정리를 켰어요" : "자동 정리를 껐어요");
+    } catch (e) {
+      toast(errText(e.message), true);
+    }
+  }
+
+  $("btnOptimize").addEventListener("click", optimizeNow);
+  $("btnOptAuto").addEventListener("click", toggleOptAuto);
 
   /* ------------------------------------------------------------ 탭 */
   var WIDE = window.matchMedia("(min-width:1080px)");
@@ -556,6 +643,7 @@
       }
     }
     if (name === "windows") loadWindows();
+    if (name === "settings") loadSysinfo();
     if (name === "files" && !$("fileList").dataset.loaded) loadFiles(S.files.root, S.files.path);
     if (!S.models.length) loadModels(false);
     syncStreamState();
@@ -1186,6 +1274,62 @@
     $("scForm").classList.add("hide");
   });
 
+  /* ------------------------------------------------------------ 인터넷 열기(주소·검색어) */
+  var WEB = { engine: store.get("webengine", "naver") };
+
+  function webEngineLabel() { return WEB.engine === "google" ? "구글" : "네이버"; }
+
+  function webApplyEngine() {
+    $("webEngineSeg").querySelectorAll("button").forEach(function (b) {
+      b.classList.toggle("on", b.dataset.engine === WEB.engine);
+    });
+    setText("webHint", "주소는 새 탭 · 검색어는 " + webEngineLabel());
+  }
+
+  $("webEngineSeg").querySelectorAll("button").forEach(function (b) {
+    b.addEventListener("click", function () {
+      WEB.engine = b.dataset.engine === "google" ? "google" : "naver";
+      store.set("webengine", WEB.engine);
+      webApplyEngine();
+      haptic(4);
+    });
+  });
+
+  // 주소처럼 보이면 그대로, 아니면 검색어로 PC 기본 브라우저에서 연다.
+  function webTarget(raw) {
+    var v = String(raw || "").trim();
+    if (!v) return null;
+    if (/^https?:\/\/\S+$/i.test(v)) return { url: v, kind: "url" };
+    if (/^[^\s가-힣]+\.[A-Za-z]{2,}(\/\S*)?$/.test(v)) return { url: "https://" + v, kind: "url" };
+    var engine = WEB.engine === "google" ? "https://www.google.com/search?q=" : "https://search.naver.com/search.naver?ie=utf-8&query=";
+    return { url: engine + encodeURIComponent(v), kind: "search", query: v };
+  }
+
+  async function openWeb() {
+    var raw = $("webQuery").value.trim();
+    var target = webTarget(raw);
+    if (!target) { $("webQuery").focus(); toast("주소나 검색어를 적어 주세요.", true); return; }
+    if (!S.url) { toast("PC에 연결해 주세요.", true); return; }
+    var btn = $("btnWebOpen");
+    btn.disabled = true;
+    $("webQuery").value = "";
+    try {
+      var r = await api("/open_url", { method: "POST", timeout: 12000, body: { url: target.url, engine: WEB.engine } });
+      var opened = (r && r.url) || target.url;
+      toast(target.kind === "search" ? "PC에서 " + webEngineLabel() + "로 \"" + target.query + "\" 검색을 열었어요" : "PC 브라우저로 열었어요");
+      setText("webHint", opened.length > 42 ? opened.slice(0, 42) + "…" : opened);
+    } catch (e) {
+      toast(errText(e.message), true);
+      $("webQuery").value = raw;
+    }
+    btn.disabled = false;
+  }
+
+  $("btnWebOpen").addEventListener("click", openWeb);
+  $("webQuery").addEventListener("keydown", function (e) {
+    if (e.key === "Enter") { e.preventDefault(); openWeb(); }
+  });
+
   /* ------------------------------------------------------------ 세그먼트 */
   function bindSeg(id, attr, fn) {
     var box = $(id);
@@ -1282,13 +1426,23 @@
     return e;
   }
 
+  // 방금 닫은 창은 Windows 가 잠시 더 보고해도 목록에 다시 나타나지 않게 한다.
+  var winClosed = {};
+  function markWinClosed(id) { winClosed[String(id)] = Date.now(); }
+  function winClosedRecently(id) {
+    var t = winClosed[String(id)];
+    if (!t) return false;
+    if (Date.now() - t > 3000) { delete winClosed[String(id)]; return false; }
+    return true;
+  }
+
   async function loadWindows() {
     if (!S.url) return;
     var box = $("winList");
     try {
       var d = await api("/windows", { timeout: 8000 });
-      var list = d.windows || [];
-      setText("winCount", d.count != null ? d.count + "개" : "");
+      var list = (d.windows || []).filter(function (w) { return !winClosedRecently(w.id); });
+      setText("winCount", list.length + "개");
       box.innerHTML = "";
       if (!list.length) {
         box.appendChild(el("div", "empty", d.note || "보이는 창이 없어요."));
@@ -1316,14 +1470,19 @@
         });
         var close = el("button", "small danger", "닫기");
         close.addEventListener("click", function () {
-          if (close.dataset.armed) {
-            sendAct({ type: "window_action", id: w.id, action: "close" });
-            setTimeout(loadWindows, 450);
-          } else {
-            close.dataset.armed = "1";
-            close.textContent = "정말?";
-            setTimeout(function () { close.dataset.armed = ""; close.textContent = "닫기"; }, 2500);
-          }
+          // 확인 팝업 없이 바로 닫고, 목록에서도 즉시 지운다.
+          close.disabled = true;
+          close.textContent = "닫는 중…";
+          markWinClosed(w.id);
+          sendAct({ type: "window_action", id: w.id, action: "close" });
+          row.classList.add("gone");
+          setTimeout(function () {
+            if (row.parentNode) row.parentNode.removeChild(row);
+            var left = $("winList").querySelectorAll(".item").length;
+            setText("winCount", left + "개");
+          }, 120);
+          toast("창을 닫았어요");
+          setTimeout(loadWindows, 350);
         });
         acts.appendChild(tag);
         acts.appendChild(go);
@@ -1438,15 +1597,34 @@
     });
   });
 
-  $("btnFileSearch").addEventListener("click", searchFiles);
+  $("btnFileSearch").addEventListener("click", function () { searchFiles(false); });
   $("fileSearchInput").addEventListener("keydown", function (e) {
-    if (e.key === "Enter") { e.preventDefault(); searchFiles(); }
+    if (e.key === "Enter") { e.preventDefault(); searchFiles(false); }
+  });
+  $("btnSearchClear").addEventListener("click", function () {
+    $("fileSearchInput").value = "";
+    SEARCH.q = "";
+    $("searchList").innerHTML = "";
+    setText("searchCount", "–");
+    $("fileSearchInput").focus();
+    haptic(5);
   });
 
-  async function searchFiles() {
-    var q = $("fileSearchInput").value.trim();
+  // 파일 카드로 이동해 방금 연 폴더를 바로 보여 준다.
+  function showFileCard(msg) {
+    $("fileList").dataset.loaded = "1";
+    var card = $("fileList");
+    try { card.scrollIntoView({ behavior: "smooth", block: "center" }); } catch (e) {}
+    if (msg) toast(msg);
+  }
+
+  // useLast: 검색창을 비운 뒤에도 바로 앞 검색어로 다시 찾는다(검색 위치 변경용).
+  async function searchFiles(useLast) {
+    var typed = $("fileSearchInput").value.trim();
+    var q = typed || (useLast ? SEARCH.q : "");
     if (!q) { $("fileSearchInput").focus(); toast("찾을 파일 이름을 적어 주세요.", true); return; }
     SEARCH.q = q;
+    $("fileSearchInput").value = "";
     var box = $("searchList");
     box.innerHTML = "";
     box.appendChild(el("div", "empty", "찾는 중…"));
@@ -1475,14 +1653,20 @@
         if (f.dir) {
           var open = el("button", "small primary", "폴더 열기");
           open.addEventListener("click", function () {
-            var root = SEARCH.root;
-            setFileRoot(root);
-            loadFiles(root, f.rel);
+            setFileRoot(SEARCH.root);
+            loadFiles(SEARCH.root, f.rel || f.name);
+            showFileCard("폴더를 열었어요 · " + (f.rel || f.name));
           });
           acts.appendChild(open);
         } else {
           var dl = el("button", "small primary", "받기");
           dl.addEventListener("click", function () { downloadFileAt(SEARCH.root, f.rel, f.name); });
+          var up = el("button", "small", "폴더 열기");
+          up.addEventListener("click", function () {
+            setFileRoot(SEARCH.root);
+            loadFiles(SEARCH.root, f.parent || "");
+            showFileCard("상위 폴더를 열었어요 · /" + (f.parent || ""));
+          });
           var op = el("button", "small", "PC에서 열기");
           op.addEventListener("click", function () {
             api("/files/open", { method: "POST", body: { root: SEARCH.root, path: f.rel } })
@@ -1679,19 +1863,84 @@
     });
   });
 
+  /* 글자 입력: 실시간 입력(치는 대로 PC에 바로) + 전송 버튼 */
+  var typeLive = store.get("typelive", "1") !== "0";
+  var typeSent = "";      // PC에 이미 들어간 글자
+  var typeTimer = 0;
+  var typeComposing = false;
+
+  function typeLiveLabel() {
+    setText("typeHint", typeLive ? "실시간 입력 켜짐" : "버튼으로만 입력");
+    $("typeLive").checked = typeLive;
+  }
+
+  // PC에 이미 들어간 글자와 새 글자의 차이만 계산한다.
+  function typeDiff(want) {
+    var common = 0;
+    while (common < want.length && common < typeSent.length && want.charAt(common) === typeSent.charAt(common)) common++;
+    return { del: typeSent.length - common, add: want.slice(common) };
+  }
+
+  function typeSendDiff(want, enter) {
+    var d = typeDiff(want);
+    if (d.del > 0) sendAct({ type: "key", key: "BackSpace", count: Math.min(200, d.del) });
+    if (d.add) sendAct({ type: "type", text: d.add, enter: !!enter, plain: true });
+    else if (enter) sendAct({ type: "hotkey", keys: ["Enter"] });
+    typeSent = want;
+  }
+
+  function typeLiveApply() {
+    if (!typeLive || !S.url || !S.online) return;
+    var want = $("typeText").value;
+    if (want === typeSent) return;
+    typeSendDiff(want, false);
+    haptic(3);
+  }
+
+  $("typeLive").addEventListener("change", function () {
+    typeLive = !!$("typeLive").checked;
+    store.set("typelive", typeLive ? "1" : "0");
+    typeSent = "";
+    typeLiveLabel();
+    toast(typeLive ? "실시간 입력 켜짐 · 치는 대로 PC에 들어가요" : "실시간 입력 꺼짐 · [입력] 버튼으로 보내요");
+  });
+
+  $("typeText").addEventListener("input", function (e) {
+    if (!typeLive) return;
+    if (typeComposing || (e && e.isComposing)) return;
+    clearTimeout(typeTimer);
+    typeTimer = setTimeout(typeLiveApply, 120);
+  });
+  $("typeText").addEventListener("compositionstart", function () { typeComposing = true; });
+  $("typeText").addEventListener("compositionend", function () {
+    typeComposing = false;
+    if (!typeLive) return;
+    clearTimeout(typeTimer);
+    typeTimer = setTimeout(typeLiveApply, 120);
+  });
+
   $("btnType").addEventListener("click", function () { sendType(false); });
   $("btnTypeEnter").addEventListener("click", function () { sendType(true); });
   $("typeText").addEventListener("keydown", function (e) {
-    if (e.key === "Enter") { e.preventDefault(); sendType(true); }
+    if (e.key === "Enter" && !e.isComposing) { e.preventDefault(); sendType(true); }
   });
   function sendType(enter) {
-    var text = $("typeText").value;
-    if (!text) { $("typeText").focus(); return; }
-    sendAct({ type: "type", text: text, enter: !!enter });
+    var want = $("typeText").value;
+    if (!want && !typeSent) { $("typeText").focus(); return; }
+    if (!S.url) { toast("먼저 PC에 연결해 주세요.", true); return; }
+    clearTimeout(typeTimer);
+    if (typeLive) {
+      typeSendDiff(want, !!enter);
+    } else {
+      sendAct({ type: "type", text: want, enter: !!enter });
+      typeSent = want;
+    }
     $("typeText").value = "";
-    toast(enter ? "입력 + Enter" : "입력 보냈어요");
+    typeSent = "";
+    toast(enter ? "입력 + Enter 보냈어요" : "입력 보냈어요");
     $("typeText").focus();
   }
+  typeLiveLabel();
 
   $("btnClipGet").addEventListener("click", async function () {
     try {
@@ -1752,7 +2001,7 @@
     custom.value = "__custom";
     custom.textContent = "직접 입력…";
     sel.appendChild(custom);
-    var want = S.model || "claude-haiku-5.5";
+    var want = S.model || "muse-ember";
     if (list.indexOf(want) < 0) {
       var o2 = document.createElement("option");
       o2.value = want; o2.textContent = want + " (저장됨)";
@@ -1823,8 +2072,8 @@
   $("btnAiModels").addEventListener("click", function () { loadModels(true); });
 
   function resolveModel() {
-    if ($("aiModel").value === "__custom") return ($("aiCustom").value || "").trim() || "claude-haiku-5.5";
-    return $("aiModel").value || "claude-haiku-5.5";
+    if ($("aiModel").value === "__custom") return ($("aiCustom").value || "").trim() || "muse-ember";
+    return $("aiModel").value || "muse-ember";
   }
 
   function fmtAction(a) {
@@ -1921,6 +2170,7 @@
     S.model = model; store.set("model", model);
     S.ai = { running: true, stop: false, step: 0, history: [], paused: false, steering: [], resumed: false, fails: 0 };
     aiLog.innerHTML = "";
+    $("aiGoal").value = "";  // 보낸 지시는 바로 비워 다음 지시를 바로 칠 수 있게 한다.
     $("btnAiRun").disabled = true;
     $("btnAiPause").disabled = false;
     $("btnAiPause").textContent = "일시정지";
@@ -2025,7 +2275,13 @@
     offset: 0,
     running: false,
     timer: 0,
-    busy: false
+    busy: false,
+    lines: [],
+    act: "",
+    model: (function () {
+      var saved = store.get("asidemodel", null);
+      return !saved ? "muse-ember" : saved;
+    })()
   };
 
   function asideLine(text, cls) {
@@ -2044,10 +2300,261 @@
     el2.textContent = text;
   }
 
+  /* ---- 어사이드 대화(말풍선) ---- */
+  // 지시·진행·답변은 아래 대화에 말풍선으로 남기고, 원본 터미널 출력은 접힌 로그로 내린다.
+  var ASIDE_CHAT_KEY = "asidechat";
+  var ASIDE_CHAT_MAX = 40;
+  var ASIDE_CHAT_TEXT_MAX = 3000;
+  var asideChat = { list: [], seq: 0, live: "" };
+
+  function asideClock(ts) {
+    var d = new Date(ts || Date.now());
+    var h = d.getHours(), m = d.getMinutes();
+    return (h < 10 ? "0" : "") + h + ":" + (m < 10 ? "0" : "") + m;
+  }
+
+  function asideClip(s, n) {
+    s = String(s == null ? "" : s);
+    if (s.length <= n) return s;
+    return s.slice(0, n).replace(/\s+$/, "") + " …";
+  }
+
+  function asideChatLoad() {
+    var raw = "";
+    try { raw = store.get(ASIDE_CHAT_KEY, ""); } catch (e) { raw = ""; }
+    var arr = null;
+    if (raw) { try { arr = JSON.parse(raw); } catch (e) { arr = null; } }
+    if (!arr || !arr.length) return [];
+    return arr.filter(function (m) {
+      return m && m.t && (m.r === "me" || m.r === "ai");
+    }).slice(-ASIDE_CHAT_MAX);
+  }
+
+  function asideChatSave() {
+    if (asideChat.list.length > ASIDE_CHAT_MAX) asideChat.list = asideChat.list.slice(-ASIDE_CHAT_MAX);
+    try { store.set(ASIDE_CHAT_KEY, JSON.stringify(asideChat.list)); } catch (e) {}
+  }
+
+  function asideChatBubble(m) {
+    var wrap = el("div", "msg " + (m.r === "me" ? "me" : "ai" + (m.st ? " " + m.st : "")));
+    wrap.setAttribute("data-id", m.id || "");
+    var bubble = el("div", "bubble");
+    if (m.r === "ai" && m.st === "run") {
+      bubble.appendChild(el("span", "spin"));
+      bubble.appendChild(document.createTextNode(m.t || "어사이드가 작업 중…"));
+    } else {
+      bubble.textContent = m.t || "";
+    }
+    wrap.appendChild(bubble);
+    var meta = el("div", "meta");
+    meta.appendChild(el("b", "", m.r === "me" ? "나" : "어사이드"));
+    meta.appendChild(document.createTextNode(" · " + asideClock(m.ts)));
+    if (m.note) meta.appendChild(document.createTextNode(" · " + m.note));
+    wrap.appendChild(meta);
+    return wrap;
+  }
+
+  function asideChatRender() {
+    var box = $("asideChat");
+    if (!box) return;
+    box.innerHTML = "";
+    if (!asideChat.list.length) {
+      box.appendChild(el("div", "aside-empty", "아직 대화가 없어요. 위에 지시를 적고 [실행]을 누르면 여기에 말풍선으로 쌓여요."));
+      return;
+    }
+    for (var i = 0; i < asideChat.list.length; i++) box.appendChild(asideChatBubble(asideChat.list[i]));
+    box.scrollTop = box.scrollHeight;
+  }
+
+  function asideChatPush(m) {
+    m.id = "m" + (asideChat.seq++) + "_" + Date.now().toString(36);
+    m.ts = Date.now();
+    asideChat.list.push(m);
+    asideChatSave();
+    var box = $("asideChat");
+    if (box) {
+      var empty = box.querySelector(".aside-empty");
+      if (empty && empty.parentNode === box) box.removeChild(empty);
+      box.appendChild(asideChatBubble(m));
+      box.scrollTop = box.scrollHeight;
+    }
+    return m.id;
+  }
+
+  function asideChatUpdate(id, patch) {
+    if (!id) return;
+    var m = null;
+    for (var i = 0; i < asideChat.list.length; i++) {
+      if (asideChat.list[i].id === id) { m = asideChat.list[i]; break; }
+    }
+    if (!m) return;
+    var changed = false;
+    for (var k in patch) {
+      if (m[k] !== patch[k]) { m[k] = patch[k]; changed = true; }
+    }
+    if (!changed) return;
+    asideChatSave();
+    var box = $("asideChat");
+    var old = null;
+    if (box) {
+      var nodes = box.querySelectorAll(".msg");
+      for (var j = 0; j < nodes.length; j++) {
+        if (nodes[j].getAttribute("data-id") === id) { old = nodes[j]; break; }
+      }
+    }
+    if (!box || !old) { asideChatRender(); return; }
+    var atBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 80;
+    box.replaceChild(asideChatBubble(m), old);
+    if (atBottom) box.scrollTop = box.scrollHeight;
+  }
+
+  function asideChatWipe() {
+    asideChat.list = [];
+    asideChat.live = "";
+    asideChatSave();
+    asideChatRender();
+  }
+
+  // 대화 말풍선만 비운다(세션은 남겨 두어 이어서 지시할 수 있음).
+  function asideChatClear() {
+    if (!asideChat.list.length) { toast("지울 대화가 없어요."); return; }
+    asideChatWipe();
+    haptic(8);
+    toast("대화를 비웠어요");
+  }
+
+  // 새 대화: 말풍선을 모두 지우고 어사이드 세션도 초기화해 처음부터 새로 시작한다.
+  function asideNewChat() {
+    if (aside.running) { toast("실행 중이에요. [중지]를 누른 뒤 새 대화를 시작해 주세요.", true); return; }
+    asideChatWipe();
+    aside.session = "";
+    store.set("asidesession", "");
+    asideSessionLabel();
+    $("asideResume").checked = false;
+    aside.job = "";
+    aside.offset = 0;
+    aside.lines = [];
+    aside.act = "";
+    asideLog.innerHTML = "";
+    asideStatus("");
+    $("asidePrompt").value = "";
+    haptic(10);
+    toast("새 대화를 시작해요");
+  }
+
+  // 페이지를 다시 열면 진행 중이던 실행의 결과는 받을 수 없으니, 남은 말풍선을 정리한다.
+  function asideChatInit() {
+    asideChat.list = asideChatLoad();
+    var stale = false;
+    asideChat.list.forEach(function (m) {
+      if (m.st === "run") { m.st = "stop"; m.note = "새로고침으로 결과 미확인"; stale = true; }
+    });
+    if (stale) asideChatSave();
+    asideChatRender();
+  }
+
+  /* ---- 어사이드 출력에서 사람이 볼 답변만 골라내기 ---- */
+  function asideClean(line) {
+    var s = String(line == null ? "" : line);
+    s = s.replace(/\u001b\[[0-9;?]*[A-Za-z]/g, "").replace(/\u001b\][^\u0007]*\u0007/g, "");
+    s = s.replace(/\r/g, "").replace(/[\u2800-\u28ff]/g, "");
+    s = s.replace(/\s+$/, "");
+    s = s.replace(/^\s*[│┃|]\s?/, "").replace(/^[\s>›»]+/, "");
+    return s.replace(/\s+$/, "");
+  }
+
+  function asideIsNoise(s) {
+    if (!s) return true;
+    if (/^[\s\-=_~─━┄┅┈┉┊┋│┃┆┇┌┐└┘├┤┬┴┼╭╮╰╯╔╗╚╝╠╣╦╩╬.·•…⋯]+$/.test(s)) return true;
+    if (/^[✔✓✅☑]\s*/.test(s) && s.length < 40) return true;
+    if (/^(thinking|processing|working|waiting|running)\b[.… ]*$/i.test(s)) return true;
+    if (/^(esc|Esc|ESC)\b.*(interrupt|stop|중단|멈추)/.test(s)) return true;
+    if (/^[.\s]*(tokens?|토큰)[\s:]*[\d.,]+/i.test(s)) return true;
+    if (/^\d+(\.\d+)?\s*(s|ms|초|sec|seconds?)$/i.test(s)) return true;
+    if (/^(press|Press)\b.*\b(to|for)\b/.test(s)) return true;
+    return false;
+  }
+
+  function asideIsAction(s) {
+    var t = s.replace(/^[●⏺○◆◇▸▹►▶»*·]\s*/, "");
+    if (/^(Read|Write|Edit|MultiEdit|Update|Bash|Shell|Run|Execute|Grep|Glob|LS|Task|TodoWrite|WebFetch|WebSearch|Browser|Navigate|Click|Type|Press|Key|Scroll|Screenshot|Snapshot|Move|Drag|Launch|Spawn|Send|Fetch|Request|Computer|Open|Visit|Search)\b\s*[(:]/i.test(t)) return true;
+    if (/^\$\s+\S/.test(s)) return true;
+    if (/^(명령|실행|도구|액션|Action|Tool)\s*[:：]/.test(t)) return true;
+    if (/^(Ran|Read|Edited|Created|Wrote|Updated|Deleted|Searched|Opened|Launched|Clicked|Typed|Pressed|Scrolled|Navigated|Visited|Downloaded|Uploaded|Saved|Moved|Waited)\b/.test(t)) return true;
+    if (/^(navigating|clicking|typing|scrolling|opening|launching|searching)\b/i.test(t)) return true;
+    return false;
+  }
+
+  // 도구 호출 줄로 나뉜 구간 중 마지막 구간(어사이드가 마지막으로 한 말)을 답변으로 쓴다.
+  function asideReplyText(lines) {
+    var segments = [], cur = [];
+    for (var i = 0; i < (lines || []).length; i++) {
+      var s = asideClean(lines[i]);
+      if (!s) { if (cur.length) cur.push(""); continue; }
+      if (asideIsNoise(s)) continue;
+      if (asideIsAction(s)) { if (cur.length) { segments.push(cur); cur = []; } continue; }
+      cur.push(s);
+    }
+    if (cur.length) segments.push(cur);
+    var texts = segments.map(function (seg) {
+      return seg.join("\n").replace(/\n{3,}/g, "\n\n").replace(/^\n+|\n+$/g, "");
+    }).filter(function (t) { return t && t.replace(/\s/g, "").length > 1; });
+    if (!texts.length) return "";
+    var last = texts[texts.length - 1];
+    if (texts.length > 1 && last.replace(/\s/g, "").length <= 12 && !/[.!?。]$/.test(last)) {
+      last = texts[texts.length - 2] + "\n\n" + last;
+    }
+    return asideClip(last, ASIDE_CHAT_TEXT_MAX);
+  }
+
+  // 실행 중 출력 한 줄을 지금 하는 일(진행 말풍선)로 기억한다.
+  function asideTrackLine(line) {
+    var s = asideClean(line);
+    if (!s || asideIsNoise(s)) return;
+    aside.lines.push(s);
+    if (aside.lines.length > 4000) aside.lines.splice(0, aside.lines.length - 4000);
+    aside.act = s;
+  }
+
   function asideSessionLabel() {
     setText("asideSession", aside.session || "세션 없음");
     $("asideResume").disabled = !aside.session;
     if (!aside.session) $("asideResume").checked = false;
+  }
+
+  /* ---- 어사이드 모델: 목록에서 고르거나 직접 입력 ---- */
+  function asideModelValue() {
+    var sel = $("asideModelSel");
+    if (sel.value === "__custom") return $("asideModel").value.trim();
+    return sel.value || "";
+  }
+
+  function asideModelApply(value) {
+    var sel = $("asideModelSel"), custom = $("asideModel");
+    var v = String(value || "").trim();
+    var known = false;
+    for (var i = 0; i < sel.options.length; i++) {
+      if (v && sel.options[i].value === v) { known = true; break; }
+    }
+    if (known) {
+      sel.value = v;
+      custom.value = "";
+      custom.classList.add("hide");
+    } else if (v) {
+      sel.value = "__custom";
+      custom.value = v;
+      custom.classList.remove("hide");
+    } else {
+      sel.value = "";
+      custom.value = "";
+      custom.classList.add("hide");
+    }
+    aside.model = v;
+  }
+
+  function asideModelSave() {
+    aside.model = asideModelValue();
+    store.set("asidemodel", aside.model);
   }
 
   // /health.aside 로 PC 의 어사이드 설치 상태를 보여 준다.
@@ -2135,7 +2642,7 @@
     }
     aside.busy = false;
     if (r.lines && r.lines.length) {
-      r.lines.forEach(function (l) { asideLine(l); });
+      r.lines.forEach(function (l) { asideLine(l); asideTrackLine(l); });
     }
     if (typeof r.next === "number") aside.offset = r.next;
     if (r.session_id && r.session_id !== aside.session) {
@@ -2147,6 +2654,10 @@
     if (r.running) {
       aside.running = true;
       asideStatus("실행 중 · " + secs + " · " + (r.permission || "guard") + (r.model ? " · " + r.model : ""), "");
+      asideChatUpdate(asideChat.live, {
+        t: "실행 중 · " + secs + (aside.act ? "\n" + asideClip(aside.act, 90) : ""),
+        st: "run"
+      });
       if (aside.mode === "aside" && !S.ai.running) {
         aiBadge("실행 중", "live");
         setText("aiHint", "어사이드 실행 중 · " + secs);
@@ -2162,6 +2673,23 @@
     var cls = r.state === "done" ? "ok" : (r.state === "stopped" ? "warn" : "err");
     asideLine("— " + label + " · " + secs + (r.session_id ? " · " + r.session_id : ""), cls);
     asideStatus(label + " · " + secs + (r.session_id ? " · 이어서 지시 가능" : "") + (r.error ? " · " + r.error : ""), cls);
+    var reply = asideReplyText(aside.lines);
+    var talk;
+    if (r.state === "done") {
+      talk = reply || (aside.act
+        ? "끝났어요. 마지막 화면 출력: " + asideClip(aside.act, 160)
+        : "끝났어요. 남은 화면 출력은 아래 [상세 실행 로그 보기]에서 볼 수 있어요.");
+    } else if (r.state === "stopped") {
+      talk = (reply ? reply + "\n\n" : "") + "중지했어요. 이어서 지시하면 지금 상태부터 계속해요.";
+    } else {
+      talk = (r.error ? r.error : "어사이드가 오류로 끝났어요.") + (reply ? "\n\n" + reply : "");
+    }
+    asideChatUpdate(asideChat.live, {
+      t: talk,
+      st: r.state === "done" ? "ok" : (r.state === "stopped" ? "stop" : "err"),
+      note: label + " · " + secs + (r.session_id ? " · 이어서 지시 가능" : "")
+    });
+    asideChat.live = "";
     if (aside.mode === "aside" && !S.ai.running) {
       aiBadge(label, r.state === "done" ? "ok" : (r.state === "stopped" ? "" : "err"));
       setText("aiHint", label + " · " + secs);
@@ -2173,16 +2701,21 @@
     var prompt = $("asidePrompt").value.trim();
     if (!prompt) { $("asidePrompt").focus(); toast("지시를 적어 주세요.", true); return; }
     if (!S.url) { toast("PC에 연결해 주세요.", true); return; }
-    var body = { prompt: prompt, permission: aside.perm, model: $("asideModel").value.trim() };
+    var body = { prompt: prompt, permission: aside.perm, model: asideModelValue() };
     if ($("asideResume").checked && aside.session) body.resume_id = aside.session;
+    $("asidePrompt").value = "";  // 보내자마자 비워 다음 지시를 바로 칠 수 있게 한다.
     $("btnAsideRun").disabled = true;
     $("btnAsideStop").disabled = false;
     $("btnAsideStop").textContent = "중지";
     asideLog.innerHTML = "";
     aside.job = "";
     aside.offset = 0;
+    aside.lines = [];
+    aside.act = "";
     asideStatus("어사이드를 시작하는 중…");
     asideLine("▶ " + prompt, "head");
+    asideChatPush({ r: "me", t: prompt, note: body.resume_id ? "이어서 지시" : "" });
+    asideChat.live = asideChatPush({ r: "ai", t: "어사이드를 시작하는 중…", st: "run" });
     try {
       var r = await api("/aside/run", { method: "POST", timeout: 25000, body: body });
       aside.job = r.job_id;
@@ -2200,6 +2733,8 @@
         : e.message;
       asideLine("✕ " + emsg, "err");
       asideStatus(emsg, "err");
+      asideChatUpdate(asideChat.live, { t: emsg, st: "err", note: "시작하지 못했어요" });
+      asideChat.live = "";
       if (aside.mode === "aside" && !S.ai.running) aiBadge("오류", "err");
       toast(emsg, true);
     }
@@ -2235,6 +2770,22 @@
   });
   $("btnAsideRun").addEventListener("click", asideRun);
   $("btnAsideStop").addEventListener("click", asideStop);
+  $("btnAsideChatClear").addEventListener("click", asideChatClear);
+  $("btnAsideNewChat").addEventListener("click", asideNewChat);
+  $("asideModelSel").addEventListener("change", function () {
+    var sel = $("asideModelSel");
+    var custom = $("asideModel");
+    if (sel.value === "__custom") {
+      custom.classList.remove("hide");
+      custom.focus();
+    } else {
+      custom.classList.add("hide");
+      custom.value = "";
+    }
+    asideModelSave();
+    haptic(4);
+  });
+  $("asideModel").addEventListener("input", asideModelSave);
   $("asidePrompt").addEventListener("keydown", function (e) {
     if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); asideRun(); }
   });
@@ -2439,7 +2990,18 @@
     loadShortcuts();
     renderShortcuts();
     fillModels();
+    // 치퍼 기본 모델이 muse-ember 로 바뀌었다(예전 기본값을 그대로 쓰던 경우만 한 번 바꾼다).
+    if (store.get("modeldefault", "") !== "muse-ember") {
+      if (!store.get("model") || store.get("model") === "claude-haiku-5.5") {
+        S.model = "muse-ember";
+        store.set("model", S.model);
+        fillModels();
+      }
+      store.set("modeldefault", "muse-ember");
+    }
+    asideModelApply(aside.model);
     asideSessionLabel();
+    asideChatInit();
     $("asidePermSeg").querySelectorAll("button").forEach(function (x) {
       x.classList.toggle("on", x.dataset.perm === aside.perm);
     });
@@ -2463,5 +3025,10 @@
     setInterval(function () {
       if (!S.online && !document.hidden) connect();
     }, 45000);
+    // 연결 감시: 직통이 끊겼는데 재연결 예약이 비어 있으면 곧바로 다시 시도한다.
+    setInterval(function () {
+      if (document.hidden || S.connecting || S.wsReady || S.reconnectTimer) return;
+      scheduleReconnect();
+    }, 4000);
   })();
 })();

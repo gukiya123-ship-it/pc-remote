@@ -1,5 +1,5 @@
 {
-  "version": "3.3.0",
+  "version": "3.4.0",
   "url": "https://gukiya123-ship-it.github.io/pc-remote/pc-agent.py",
-  "notes": "어사이드(Aside) CLI 연동: /aside/run · /aside/status · /aside/stop, /health.aside(설치 여부·경로). AI 자동조작 카드에서 치퍼 AI ↔ 어사이드 모드 전환, 권한(guard/full-access)·모델 지정·세션 이어서 지시·실시간 출력"
+  "notes": "3.4: 터널 끊김 시 1~5초 자동 재연결·새 주소 즉시 게시, 공개 주소 무응답 시 cloudflared 자동 재시작, /optimize(CPU·RAM 과부하 자동 정리·켜고 끄기), /open_url 검색어 지원, /windows 좀비 창 제외, 실시간 타이핑(plain)"
 }
