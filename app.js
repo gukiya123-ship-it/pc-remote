@@ -1768,10 +1768,10 @@
     if (!force && cached && cached.at && Date.now() - cached.at < 6 * 3600 * 1000 && cached.ids && cached.ids.length) {
       S.models = cached.ids;
       fillModels();
-      $("aiHint").textContent = "모델 " + S.models.length + "개 (캐시)";
+      aiHintSet("모델 " + S.models.length + "개 (캐시)");
       return;
     }
-    $("aiHint").textContent = "모델 목록 불러오는 중…";
+    aiHintSet("모델 목록 불러오는 중…");
     var ids = null;
     // 1) CheaperInference 직접 조회 (CORS 허용)
     try {
@@ -1811,7 +1811,7 @@
     S.models = ids;
     store.set("models", JSON.stringify({ at: Date.now(), ids: ids }));
     fillModels();
-    $("aiHint").textContent = "모델 " + ids.length + "개 · 기본 " + (S.model || "claude-haiku-5.5");
+    aiHintSet("모델 " + ids.length + "개 · 기본 " + (S.model || "claude-haiku-5.5"));
   }
 
   $("aiModel").addEventListener("change", function () {
@@ -1854,6 +1854,12 @@
     if (!b) return;
     b.textContent = text || "대기";
     b.className = "badge" + (cls ? " " + cls : "");
+  }
+
+  // 치퍼 AI 쪽 안내문은 치퍼 모드일 때만 헤더를 바꾼다(어사이드 모드의 표시를 덮지 않게).
+  function aiHintSet(text) {
+    if (typeof aside !== "undefined" && aside && aside.mode === "aside" && !S.ai.running) return;
+    setText("aiHint", text);
   }
 
   function aiStatus(text) {
