@@ -316,6 +316,10 @@
 
   /* ---------- AI ---------- */
   .ai-log{display:flex;flex-direction:column;gap:6px;margin-top:9px;max-height:420px;overflow:auto}
+  .aside-line{white-space:pre-wrap;word-break:break-word;font-family:var(--mono);font-size:11.5px;line-height:1.5;color:var(--muted)}
+  .aside-line.head{color:var(--ink);font-weight:700}
+  .aside-line.warn{color:var(--warn)}
+  .aside-line.err{color:var(--err)}
   .ai-item{border:1px solid var(--line);border-radius:10px;padding:8px 9px;background:var(--card2);font-size:12.5px}
   .ai-item .head{display:flex;gap:6px;align-items:baseline}
   .ai-item .n{font-weight:800;font-size:10.5px;color:var(--muted);font-family:var(--mono)}
@@ -537,6 +541,11 @@
     <!-- ④ AI 자동조작 -->
     <div class="card" id="aiCard">
       <h2>🤖 AI 자동조작 <span class="sub" id="aiHint">스텝 제한 없음</span><span class="spacer"></span><span class="badge" id="aiBadge">대기</span></h2>
+      <div class="seg" id="aiModeSeg" role="group" aria-label="AI 자동조작 방식" style="margin-bottom:9px">
+        <button data-aimode="chipper" class="on">치퍼 AI</button>
+        <button data-aimode="aside">어사이드 (Aside)</button>
+      </div>
+      <div id="aiChipperPane">
       <textarea id="aiGoal" rows="2" placeholder="예: 크롬 열어서 네이버에서 오늘 날씨 검색해줘" spellcheck="false"></textarea>
       <div class="row" style="margin-top:8px">
         <select id="aiModel" style="flex:1 1 170px;min-width:0"></select>
@@ -559,6 +568,30 @@
       </div>
       <p class="hint" style="margin:8px 0 0">AI가 보내는 클릭·입력·실행은 PC에 바로 적용돼요. 스텝 제한 없이 끝날 때까지 하고, [일시정지]·[중지]로 언제든 멈춰요.</p>
       <div class="ai-log" id="aiLog"></div>
+      </div>
+      <div id="aiAsidePane" class="hide">
+        <div class="statusline" id="asideState">어사이드 연결 확인 중…</div>
+        <textarea id="asidePrompt" rows="2" placeholder="예: 크롬 열어서 네이버에서 오늘 날씨 검색해줘" spellcheck="false" style="margin-top:8px"></textarea>
+        <div class="row tight" style="margin-top:8px">
+          <span class="hint">권한</span>
+          <div class="seg" id="asidePermSeg" role="group" aria-label="어사이드 권한 모드">
+            <button data-perm="guard" class="on">기본 (guard)</button>
+            <button data-perm="full-access">전체 허용</button>
+          </div>
+        </div>
+        <input type="text" id="asideModel" placeholder="모델 (비우면 어사이드 기본 설정)" style="margin-top:8px" autocomplete="off" spellcheck="false">
+        <label class="hint" style="display:inline-flex;gap:6px;align-items:center;cursor:pointer;margin-top:9px">
+          <input type="checkbox" id="asideResume" style="width:auto;margin:0"> 이어서 지시
+          <span class="mono" id="asideSession">세션 없음</span>
+        </label>
+        <div class="row" style="margin-top:8px">
+          <button class="primary" id="btnAsideRun">실행</button>
+          <button id="btnAsideStop" disabled>중지</button>
+        </div>
+        <div class="statusline" id="asideNow" style="display:none"></div>
+        <p class="hint" style="margin:8px 0 0">어사이드 CLI에 지시를 넘기면 어사이드에 연결된 모델이 PC를 직접 조작해요. 출력은 아래에 실시간으로 쌓이고, [전체 허용]은 확인 없이 실행하는 모드예요.</p>
+        <div class="ai-log" id="asideLog"></div>
+      </div>
     </div>
 
   </section>
@@ -803,6 +836,6 @@
 </main>
 
 <div class="toast" id="toast"></div>
-<script src="./app.js?v=3.3.1"></script>
+<script src="./app.js?v=3.4.0"></script>
 </body>
 </html>

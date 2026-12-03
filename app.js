@@ -200,6 +200,7 @@
     var legacy = $("legacyBox");
     if (legacy) legacy.classList.toggle("hide", major >= 3);
     setText("agentHost", h.host || "–");
+    renderAsideInfo(h);
     setText("infoUrl", S.url);
     setText("dashHost", h.host || "–");
     var saveDir = h.upload_dir || h.downloads;
@@ -2006,6 +2007,223 @@
   }
   function sleep(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
 
+  /* ------------------------------------------------------------ 어사이드 (Aside) */
+  // PC에 설치된 어사이드 CLI에 지시를 넘기고, 출력을 0.8초 간격으로 폴링해 보여 준다.
+  var ASIDE_POLL_MS = 800;
+  var asideLog = $("asideLog");
+  var aside = {
+    mode: store.get("aimode", "chipper"),
+    perm: store.get("asideperm", "guard"),
+    session: store.get("asidesession", ""),
+    job: "",
+    offset: 0,
+    running: false,
+    timer: 0,
+    busy: false
+  };
+
+  function asideLine(text, cls) {
+    var d = el("div", "aside-line" + (cls ? " " + cls : ""));
+    d.textContent = String(text == null ? "" : text);
+    asideLog.appendChild(d);
+    while (asideLog.children.length > 600) asideLog.removeChild(asideLog.firstChild);
+    asideLog.scrollTop = asideLog.scrollHeight;
+  }
+
+  function asideStatus(text, cls) {
+    var el2 = $("asideNow");
+    if (!text) { el2.style.display = "none"; el2.textContent = ""; return; }
+    el2.style.display = "block";
+    el2.className = "statusline" + (cls ? " " + cls : "");
+    el2.textContent = text;
+  }
+
+  function asideSessionLabel() {
+    setText("asideSession", aside.session || "세션 없음");
+    $("asideResume").disabled = !aside.session;
+    if (!aside.session) $("asideResume").checked = false;
+  }
+
+  // /health.aside 로 PC 의 어사이드 설치 상태를 보여 준다.
+  function renderAsideInfo(h) {
+    var box = $("asideState");
+    if (!box) return;
+    var info = h && h.aside ? h.aside : null;
+    if (!info) {
+      box.className = "statusline warn";
+      box.textContent = "이 PC 에이전트에는 어사이드 연동이 없어요. 에이전트를 3.3 이상으로 업데이트해 주세요.";
+      return;
+    }
+    if (info.available) {
+      box.className = "statusline ok";
+      box.textContent = "어사이드 연결됨 · " + (info.path || "aside.exe");
+    } else {
+      box.className = "statusline err";
+      box.textContent = "PC에 어사이드(Aside) CLI가 없어요. 어사이드를 설치하면 자동으로 잡혀요.";
+    }
+  }
+
+  async function asideRefresh() {
+    if (!S.url) {
+      $("asideState").className = "statusline warn";
+      $("asideState").textContent = "PC에 연결하면 어사이드 상태를 확인해요.";
+      return;
+    }
+    try {
+      renderAsideInfo(await api("/health", { timeout: 8000 }));
+    } catch (e) {
+      $("asideState").className = "statusline err";
+      $("asideState").textContent = "어사이드 상태를 확인하지 못했어요: " + e.message;
+    }
+  }
+
+  function setAiMode(mode, silent) {
+    if (mode !== "aside") mode = "chipper";
+    aside.mode = mode;
+    store.set("aimode", mode);
+    $("aiModeSeg").querySelectorAll("button").forEach(function (b) {
+      b.classList.toggle("on", b.dataset.aimode === mode);
+    });
+    $("aiChipperPane").classList.toggle("hide", mode !== "chipper");
+    $("aiAsidePane").classList.toggle("hide", mode !== "aside");
+    if (mode === "aside") {
+      if (!S.ai.running) setText("aiHint", "어사이드 CLI 연동");
+      if (!S.ai.running) aiBadge(aside.running ? "실행 중" : (aside.job ? "–" : "대기"), aside.running ? "live" : "");
+      asideRefresh();
+      if (aside.running) startAsidePoll();
+    } else if (!S.ai.running) {
+      setText("aiHint", "스텝 제한 없음");
+      aiBadge("대기", "");
+    }
+    if (!silent) haptic(6);
+  }
+
+  function startAsidePoll() {
+    if (aside.timer) return;
+    aside.timer = setInterval(asidePoll, ASIDE_POLL_MS);
+  }
+  function stopAsidePoll() {
+    clearInterval(aside.timer);
+    aside.timer = 0;
+  }
+
+  async function asidePoll() {
+    if (!aside.job || !S.url || aside.busy) return;
+    aside.busy = true;
+    var r = null;
+    try {
+      r = await api(
+        "/aside/status?job_id=" + encodeURIComponent(aside.job) + "&offset=" + aside.offset,
+        { timeout: 12000 }
+      );
+    } catch (e) {
+      aside.busy = false;
+      asideStatus("상태를 읽지 못했어요: " + e.message, "err");
+      return;
+    }
+    aside.busy = false;
+    if (r.lines && r.lines.length) {
+      r.lines.forEach(function (l) { asideLine(l); });
+    }
+    if (typeof r.next === "number") aside.offset = r.next;
+    if (r.session_id && r.session_id !== aside.session) {
+      aside.session = r.session_id;
+      store.set("asidesession", aside.session);
+      asideSessionLabel();
+    }
+    var secs = (r.elapsed == null ? 0 : r.elapsed) + "초";
+    if (r.running) {
+      aside.running = true;
+      asideStatus("실행 중 · " + secs + " · " + (r.permission || "guard") + (r.model ? " · " + r.model : ""), "");
+      if (aside.mode === "aside" && !S.ai.running) {
+        aiBadge("실행 중", "live");
+        setText("aiHint", "어사이드 실행 중 · " + secs);
+      }
+      return;
+    }
+    stopAsidePoll();
+    aside.running = false;
+    $("btnAsideRun").disabled = false;
+    $("btnAsideStop").disabled = true;
+    $("btnAsideStop").textContent = "중지";
+    var label = r.state === "done" ? "완료" : (r.state === "stopped" ? "중지됨" : "오류");
+    var cls = r.state === "done" ? "ok" : (r.state === "stopped" ? "warn" : "err");
+    asideLine("— " + label + " · " + secs + (r.session_id ? " · " + r.session_id : ""), cls);
+    asideStatus(label + " · " + secs + (r.session_id ? " · 이어서 지시 가능" : "") + (r.error ? " · " + r.error : ""), cls);
+    if (aside.mode === "aside" && !S.ai.running) {
+      aiBadge(label, r.state === "done" ? "ok" : (r.state === "stopped" ? "" : "err"));
+      setText("aiHint", label + " · " + secs);
+    }
+  }
+
+  async function asideRun() {
+    if (aside.running) return;
+    var prompt = $("asidePrompt").value.trim();
+    if (!prompt) { $("asidePrompt").focus(); toast("지시를 적어 주세요.", true); return; }
+    if (!S.url) { toast("PC에 연결해 주세요.", true); return; }
+    var body = { prompt: prompt, permission: aside.perm, model: $("asideModel").value.trim() };
+    if ($("asideResume").checked && aside.session) body.resume_id = aside.session;
+    $("btnAsideRun").disabled = true;
+    $("btnAsideStop").disabled = false;
+    $("btnAsideStop").textContent = "중지";
+    asideLog.innerHTML = "";
+    aside.job = "";
+    aside.offset = 0;
+    asideStatus("어사이드를 시작하는 중…");
+    asideLine("▶ " + prompt, "head");
+    try {
+      var r = await api("/aside/run", { method: "POST", timeout: 25000, body: body });
+      aside.job = r.job_id;
+      aside.running = true;
+      if (r.command) asideLine("$ " + r.command.join(" "), "");
+      asideStatus("실행 중 · 0초 · " + (r.permission || "guard") + (r.model ? " · " + r.model : ""), "");
+      if (aside.mode === "aside" && !S.ai.running) { aiBadge("실행 중", "live"); setText("aiHint", "어사이드 실행 중"); }
+      startAsidePoll();
+    } catch (e) {
+      aside.running = false;
+      $("btnAsideRun").disabled = false;
+      $("btnAsideStop").disabled = true;
+      asideLine("✕ " + e.message, "err");
+      asideStatus(e.message, "err");
+      if (aside.mode === "aside" && !S.ai.running) aiBadge("오류", "err");
+      toast(e.message, true);
+    }
+  }
+
+  async function asideStop() {
+    if (!aside.running) return;
+    $("btnAsideStop").disabled = true;
+    $("btnAsideStop").textContent = "멈추는 중…";
+    asideStatus("중지하는 중…");
+    try {
+      var r = await api("/aside/stop", { method: "POST", timeout: 15000, body: { job_id: aside.job } });
+      asideLine(r.stopped ? "■ 중지 요청" : (r.note || "실행 중인 작업이 없어요."), r.stopped ? "warn" : "");
+    } catch (e) {
+      asideLine("중지 실패: " + e.message, "err");
+    }
+    aside.busy = false;
+    asidePoll();
+  }
+
+  $("aiModeSeg").querySelectorAll("button").forEach(function (b) {
+    b.addEventListener("click", function () { setAiMode(b.dataset.aimode); });
+  });
+  $("asidePermSeg").querySelectorAll("button").forEach(function (b) {
+    b.addEventListener("click", function () {
+      aside.perm = b.dataset.perm === "full-access" ? "full-access" : "guard";
+      store.set("asideperm", aside.perm);
+      $("asidePermSeg").querySelectorAll("button").forEach(function (x) {
+        x.classList.toggle("on", x.dataset.perm === aside.perm);
+      });
+      haptic(5);
+    });
+  });
+  $("btnAsideRun").addEventListener("click", asideRun);
+  $("btnAsideStop").addEventListener("click", asideStop);
+  $("asidePrompt").addEventListener("keydown", function (e) {
+    if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); asideRun(); }
+  });
+
   /* ------------------------------------------------------------ 터미널 */
   var shellKind = "cmd";
   $("shellSeg").querySelectorAll("button").forEach(function (b) {
@@ -2206,12 +2424,18 @@
     loadShortcuts();
     renderShortcuts();
     fillModels();
+    asideSessionLabel();
+    $("asidePermSeg").querySelectorAll("button").forEach(function (x) {
+      x.classList.toggle("on", x.dataset.perm === aside.perm);
+    });
+    setAiMode(aside.mode, true);
     setTab(tab && document.getElementById("pane-" + tab) ? tab : "screen");
     if ("serviceWorker" in navigator) {
       try { navigator.serviceWorker.register("./sw.js"); } catch (e) {}
     }
     if (S.url) { $("setUrl").value = S.url; }
     await connect();
+    if (aside.mode === "aside") asideRefresh();
     loadSysinfo();
     setInterval(function () {
       if (document.hidden) return;

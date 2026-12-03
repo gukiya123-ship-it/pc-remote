@@ -24,6 +24,12 @@ cloudflared 가 없으면 안내만 남기고 로컬 서버는 계속 돈다.
   - /screenshot JSON(mode · since 해시로 "화면 그대로" 스킵)
   - /sysinfo /windows /window_action /clipboard /files/list /files/open /quick /shell
   - 조작 직후 0.12초 뒤 새 화면을 같은 응답에 담음(2왕복 → 1왕복)
+
+3.3 (어사이드 CLI 연동)
+  - /aside/run    PC에 설치된 어사이드(aside.exe)에 지시를 넘겨 백그라운드 실행(job_id)
+  - /aside/status 실행 상태 · 실시간 출력 · 세션 ID(ses_...) 조회(offset 으로 새 줄만)
+  - /aside/stop   실행 중인 어사이드 프로세스 트리 종료
+  - /health 에 aside {available, path} 포함
 """
 
 import argparse
@@ -52,7 +58,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
 APP_NAME = "pickle-pc-agent"
-VERSION = "3.2"
+VERSION = "3.3"
 PORT = 8765
 MAX_JPEG_BYTES = 170 * 1024  # 미니앱 응답 상한(192KB) 안쪽으로 유지
 
@@ -2596,7 +2602,7 @@ def serve_file_raw(h, query):
 
 
 # ------------------------------------------------------------------ 자기 업데이트
-AGENT_VERSION = "3.2.0"
+AGENT_VERSION = "3.3.0"
 UPDATE_BASE = os.environ.get(
     "PC_AGENT_UPDATE_BASE", "https://gukiya123-ship-it.github.io/pc-remote"
 ).rstrip("/")
@@ -3231,6 +3237,320 @@ SHOT_PATHS = {
 }
 
 
+# ------------------------------------------------------------------ 어사이드(Aside) CLI
+# PC에 설치된 어사이드 CLI(aside.exe)에 지시를 넘겨, 어사이드에 연결된 모델이 PC를 직접 조작한다.
+# 화면 클릭을 흉내 내는 대신 로컬 CLI에 프롬프트를 인자로 넘기고 출력을 실시간으로 모아 준다.
+ASIDE_REL = ("Aside", "CLI", "current", "aside.exe")
+ASIDE_SESSION_RE = re.compile(r"ses_[A-Za-z0-9]{4,64}")
+ASIDE_MODEL_RE = re.compile(r"^[A-Za-z0-9._:/@+-]{1,120}$")
+ASIDE_EFFORT_RE = re.compile(r"^[A-Za-z-]{1,20}$")
+ASIDE_JOBS = {}          # job_id -> 실행 상태(메모리)
+ASIDE_ORDER = []         # 오래된 job_id 부터
+ASIDE_LOCK = threading.Lock()
+ASIDE_MAX_JOBS = 12      # 끝난 job 은 최근 것만 남긴다
+ASIDE_MAX_LINES = 4000   # job 하나가 들고 있는 로그 줄 수
+ASIDE_PERMISSIONS = ("guard", "full-access")
+
+
+def find_aside_exe():
+    """PC에 설치된 어사이드 CLI 경로. 없으면 빈 문자열.
+
+    PC_AGENT_ASIDE_EXE 로 직접 지정할 수 있고, 없으면
+    %LOCALAPPDATA%\\Aside\\CLI\\current\\aside.exe → PATH 의 aside 순으로 찾는다.
+    """
+    override = (os.environ.get("PC_AGENT_ASIDE_EXE") or "").strip()
+    if override and os.path.isfile(override):
+        return override
+    local = (os.environ.get("LOCALAPPDATA") or "").strip()
+    if local:
+        path = os.path.join(local, *ASIDE_REL)
+        if os.path.isfile(path):
+            return path
+    return shutil.which("aside") or shutil.which("aside.exe") or ""
+
+
+def aside_info():
+    path = find_aside_exe()
+    return {"available": bool(path), "path": path}
+
+
+def aside_permission(value):
+    raw = str(value or "").strip().lower()
+    if raw in ("full-access", "full_access", "fullaccess", "full", "all"):
+        return "full-access"
+    return "guard"
+
+
+def aside_command(exe, prompt, model="", permission="guard", resume_id="", effort=""):
+    """`aside [options] [prompt...]` · `aside session resume <ses_id> <prompt>` 명령줄."""
+    cmd = [exe]
+    if model:
+        cmd += ["-m", model]
+    if effort:
+        cmd += ["--effort", effort]
+    cmd += ["--permission", permission]
+    if resume_id:
+        cmd += ["session", "resume", resume_id]
+    # '-' 로 시작하는 지시를 옵션으로 오해하지 않게 한 칸 띄운다.
+    cmd.append((" " + prompt) if prompt.startswith("-") else prompt)
+    return cmd
+
+
+def _aside_find(job_id="", running_only=False):
+    with ASIDE_LOCK:
+        if job_id:
+            job = ASIDE_JOBS.get(job_id)
+            if job and (not running_only or job.get("state") == "running"):
+                return job
+            return None
+        for jid in reversed(ASIDE_ORDER):
+            job = ASIDE_JOBS.get(jid)
+            if not job:
+                continue
+            if running_only and job.get("state") != "running":
+                continue
+            return job
+        return None
+
+
+def _aside_add_line(job, line):
+    with ASIDE_LOCK:
+        job["lines"].append(line)
+        overflow = len(job["lines"]) - ASIDE_MAX_LINES
+        if overflow > 0:
+            del job["lines"][:overflow]
+            job["base"] += overflow
+        if not job["session_id"]:
+            found = ASIDE_SESSION_RE.search(line)
+            if found:
+                job["session_id"] = found.group(0)
+
+
+def _aside_pump(job):
+    """출력을 한 줄씩 모으고, 프로세스가 끝나면 상태를 확정한다."""
+    proc = job.get("proc")
+    stream = proc.stdout if proc is not None else None
+    try:
+        if stream is not None:
+            for raw in iter(stream.readline, ""):
+                line = ANSI_RE.sub("", str(raw)).rstrip("\r\n")
+                if line.strip():
+                    _aside_add_line(job, line)
+    except Exception as exc:  # 스트림이 닫히는 등
+        job["error"] = job.get("error") or str(exc)[:200]
+    finally:
+        code = None
+        try:
+            if proc is not None:
+                code = proc.wait()
+        except Exception:
+            code = None
+        with ASIDE_LOCK:
+            if job.get("state") == "running":
+                if job.get("stopped"):
+                    job["state"] = "stopped"
+                elif code == 0:
+                    job["state"] = "done"
+                else:
+                    job["state"] = "error"
+                if job["state"] == "error" and not job.get("error"):
+                    job["error"] = "어사이드가 종료 코드 {} 로 끝났습니다.".format(code)
+            job["exit_code"] = code
+            if not job.get("ended"):
+                job["ended"] = time.time()
+        try:
+            if stream is not None:
+                stream.close()
+        except Exception:
+            pass
+
+
+def aside_run(body):
+    """POST /aside/run — 어사이드를 백그라운드로 실행하고 job_id 를 돌려준다."""
+    prompt = str(body.get("prompt") or "").strip()
+    if not prompt:
+        raise ValueError("prompt(지시 내용)가 비어 있습니다.")
+    if len(prompt) > 8000:
+        raise ValueError("지시가 너무 깁니다(8000자 이내로 적어 주세요).")
+
+    exe = find_aside_exe()
+    if not exe:
+        raise ValueError("PC에 어사이드(Aside) CLI가 없습니다. 어사이드를 설치하면 자동으로 잡힙니다.")
+
+    model = str(body.get("model") or "").strip()
+    if model and not ASIDE_MODEL_RE.match(model):
+        raise ValueError("모델 이름이 올바르지 않습니다.")
+    effort = str(body.get("effort") or "").strip()
+    if effort and not ASIDE_EFFORT_RE.match(effort):
+        raise ValueError("effort 값이 올바르지 않습니다.")
+    resume_id = str(body.get("resume_id") or "").strip()
+    if resume_id and not ASIDE_SESSION_RE.fullmatch(resume_id):
+        raise ValueError("이어갈 세션 ID(ses_...)가 올바르지 않습니다.")
+    permission = aside_permission(body.get("permission"))
+
+    cmd = aside_command(exe, prompt, model, permission, resume_id, effort)
+
+    env = os.environ.copy()
+    env["PYTHONIOENCODING"] = "utf-8"
+    env["PYTHONUTF8"] = "1"
+    flags = 0
+    if os.name == "nt":
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+    workdir = os.path.expanduser("~") or SCRIPT_DIR
+    if not os.path.isdir(workdir):
+        workdir = SCRIPT_DIR
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            bufsize=1,
+            cwd=workdir,
+            env=env,
+            creationflags=flags,
+        )
+    except OSError as exc:
+        raise ValueError("어사이드를 실행하지 못했습니다: {}".format(exc))
+
+    job = {
+        "id": "job_" + secrets.token_hex(6),
+        "command": cmd,
+        "prompt": prompt,
+        "permission": permission,
+        "model": model,
+        "resume_id": resume_id,
+        "state": "running",
+        "started": time.time(),
+        "ended": 0.0,
+        "exit_code": None,
+        "lines": [],
+        "base": 0,
+        "session_id": "",
+        "error": "",
+        "stopped": False,
+        "proc": proc,
+    }
+    with ASIDE_LOCK:
+        ASIDE_JOBS[job["id"]] = job
+        ASIDE_ORDER.append(job["id"])
+        # 오래된 것부터 정리하되 실행 중인 job 은 남긴다.
+        if len(ASIDE_ORDER) > ASIDE_MAX_JOBS:
+            finished = [
+                jid
+                for jid in ASIDE_ORDER
+                if jid != job["id"] and ASIDE_JOBS.get(jid, {}).get("state") != "running"
+            ]
+            while len(ASIDE_ORDER) > ASIDE_MAX_JOBS and finished:
+                old = finished.pop(0)
+                if old in ASIDE_ORDER:
+                    ASIDE_ORDER.remove(old)
+                ASIDE_JOBS.pop(old, None)
+
+    threading.Thread(target=_aside_pump, args=(job,), daemon=True).start()
+    log("[aside] {} 실행 pid={} {}".format(job["id"], proc.pid, prompt[:60]))
+    return {
+        "ok": True,
+        "job_id": job["id"],
+        "state": "running",
+        "pid": proc.pid,
+        "permission": permission,
+        "model": model,
+        "resume_id": resume_id,
+        "command": cmd,
+    }
+
+
+def aside_state(job_id="", offset=0, limit=600):
+    """GET /aside/status — 상태 + offset 이후의 새 출력 줄."""
+    job = _aside_find(str(job_id or ""))
+    if not job:
+        raise ValueError("어사이드 실행 기록이 없습니다. 먼저 /aside/run 으로 실행해 주세요.")
+    try:
+        offset = int(offset or 0)
+        limit = int(limit or 600)
+    except (TypeError, ValueError):
+        offset, limit = 0, 600
+    limit = max(1, min(limit, 2000))
+    with ASIDE_LOCK:
+        base = job["base"]
+        total = base + len(job["lines"])
+        start = base if offset < base else min(offset, total)
+        chunk = job["lines"][start - base: start - base + limit]
+        state = job["state"]
+        out = {
+            "ok": True,
+            "job_id": job["id"],
+            "state": state,
+            "running": state == "running",
+            "exit_code": job["exit_code"],
+            "session_id": job["session_id"],
+            "started": job["started"],
+            "ended": job["ended"],
+            "elapsed": round((job["ended"] or time.time()) - job["started"], 1),
+            "permission": job.get("permission") or "guard",
+            "model": job.get("model") or "",
+            "resume_id": job.get("resume_id") or "",
+            "prompt": job["prompt"],
+            "command": job["command"],
+            "lines": chunk,
+            "offset": start,
+            "next": start + len(chunk),
+            "total": total,
+            "dropped": base,
+            "error": job.get("error") or "",
+        }
+    return out
+
+
+def aside_stop(job_id=""):
+    """POST /aside/stop — 실행 중인 어사이드 프로세스 트리를 끝낸다."""
+    job = _aside_find(str(job_id or ""), running_only=True)
+    if not job:
+        return {"ok": True, "stopped": False, "note": "실행 중인 어사이드 작업이 없습니다."}
+    proc = job.get("proc")
+    pid = getattr(proc, "pid", None)
+    with ASIDE_LOCK:
+        job["stopped"] = True
+    if os.name == "nt" and pid:
+        try:
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(pid)],
+                capture_output=True,
+                timeout=10,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        except Exception as exc:
+            job["error"] = "중지 명령 실패: {}".format(exc)[:180]
+        try:
+            proc.kill()
+        except Exception:
+            pass
+    else:
+        try:
+            proc.terminate()
+        except Exception:
+            pass
+        try:
+            proc.wait(timeout=3)
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+    with ASIDE_LOCK:
+        if job.get("state") == "running":
+            job["state"] = "stopped"
+        if not job.get("ended"):
+            job["ended"] = time.time()
+    log("[aside] {} 중지 요청(pid={})".format(job["id"], pid))
+    return {"ok": True, "stopped": True, "job_id": job["id"], "state": job["state"]}
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "PicklePCAgent/" + VERSION
     protocol_version = "HTTP/1.1"
@@ -3333,7 +3653,8 @@ class Handler(BaseHTTPRequestHandler):
                     "screen": {"w": size.get("w", 0), "h": size.get("h", 0)},
                     "downloads": downloads_dir(),
                     "upload_dir": downloads_dir(),
-                    "caps": ["sysinfo", "windows", "clipboard", "files", "files_search", "quick", "shell", "open_url", "screenshot", "action_shot", "ws", "frame", "raw_upload", "raw_download", "ai", "ai_unlimited_steps"],
+                    "caps": ["sysinfo", "windows", "clipboard", "files", "files_search", "quick", "shell", "open_url", "screenshot", "action_shot", "ws", "frame", "raw_upload", "raw_download", "ai", "ai_unlimited_steps", "aside"],
+                    "aside": aside_info(),
                     "modes": sorted(MODE_PRESETS.keys()),
                     "agent_version": AGENT_VERSION,
                     "update": {"remote": UPDATE_STATE.get("remote") or "", "error": UPDATE_STATE.get("error") or ""},
@@ -3494,6 +3815,18 @@ class Handler(BaseHTTPRequestHandler):
                 body["image_b64"] = base64.b64encode(data).decode("ascii")
             return self._json(body)
 
+        if path == "/aside/status":
+            try:
+                return self._json(
+                    aside_state(
+                        (query.get("job_id") or [""])[0],
+                        (query.get("offset") or [0])[0],
+                        (query.get("limit") or [600])[0],
+                    )
+                )
+            except ValueError as exc:
+                return self._fail(400, str(exc))
+
         if path == "/sysinfo":
             return self._json(sys_info())
 
@@ -3599,6 +3932,22 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(data)
             return
+
+        if path == "/aside/run":
+            try:
+                return self._json(aside_run(body))
+            except ValueError as exc:
+                return self._fail(400, str(exc))
+            except Exception as exc:
+                log("aside 실행 실패:", exc)
+                return self._fail(500, "{}: {}".format(type(exc).__name__, exc))
+
+        if path == "/aside/stop":
+            try:
+                return self._json(aside_stop(body.get("job_id") or ""))
+            except Exception as exc:
+                log("aside 중지 실패:", exc)
+                return self._fail(500, "{}: {}".format(type(exc).__name__, exc))
 
         if path == "/self_update":
             try:
