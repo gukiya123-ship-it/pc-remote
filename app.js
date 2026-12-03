@@ -59,9 +59,9 @@
     pingTimer: 0,
     pingSent: 0,
     connectingUrl: "",
-    files: { root: "downloads", path: "" },
+    files: { root: "desktop", path: "" },
     uploading: false,
-    ai: { running: false, stop: false, step: 0, history: [] },
+    ai: { running: false, stop: false, step: 0, history: [], paused: false, steering: [], resumed: false, fails: 0 },
     models: [],
     health: {},
     paused: false
@@ -195,7 +195,8 @@
     setText("agentHost", h.host || "–");
     setText("infoUrl", S.url);
     setText("dashHost", h.host || "–");
-    if (h.downloads) setText("upWhere", "저장 위치: " + h.downloads);
+    var saveDir = h.upload_dir || h.downloads;
+    if (saveDir) setText("upWhere", "저장 위치: " + saveDir);
     return h;
   }
 
@@ -548,7 +549,7 @@
     }
     if (name === "windows") loadWindows();
     if (name === "files" && !$("fileList").dataset.loaded) loadFiles(S.files.root, S.files.path);
-    if (name === "ai" && !S.models.length) loadModels(false);
+    if (!S.models.length) loadModels(false);
     syncStreamState();
   }
   document.querySelectorAll("#tabs button").forEach(function (b) {
@@ -644,6 +645,8 @@
   }
 
   function sendAct(obj) {
+    // AI가 조작 중인데 사용자가 화면·패드·버튼을 직접 만지면, 그 화면은 사용자의 것이므로 AI를 멈춘다.
+    if (S.ai.running && !S.ai.paused) aiPause("직접 조작해서 잠깐 멈췄어요 · [재개]를 누르면 이 화면에서 이어서 해요");
     if (!S.url) { toast("먼저 PC에 연결해 주세요.", true); return; }
     obj.mode = obj.mode || S.mode;
     if (S.wsReady && S.ws && S.ws.readyState === 1) {
@@ -1343,11 +1346,17 @@
     return parts.join("/");
   }
 
+  function setFileRoot(root) {
+    $("fileRoots").querySelectorAll("button").forEach(function (x) {
+      x.classList.toggle("on", x.dataset.root === root);
+    });
+    S.files.root = root;
+    S.files.path = "";
+  }
+
   $("fileRoots").querySelectorAll("button").forEach(function (b) {
     b.addEventListener("click", function () {
-      $("fileRoots").querySelectorAll("button").forEach(function (x) { x.classList.toggle("on", x === b); });
-      S.files.root = b.dataset.root;
-      S.files.path = "";
+      setFileRoot(b.dataset.root);
       loadFiles(S.files.root, "");
     });
   });
@@ -1410,9 +1419,89 @@
   $("btnFileRefresh").addEventListener("click", function () { loadFiles(S.files.root, S.files.path); });
   $("btnFileUp").addEventListener("click", function () { loadFiles(S.files.root, parentPath(S.files.path)); });
 
+  /* ---- PC 파일 이름 검색 ---- */
+  var SEARCH = { root: "desktop", q: "" };
+
+  $("searchRootSeg").querySelectorAll("button").forEach(function (b) {
+    b.addEventListener("click", function () {
+      $("searchRootSeg").querySelectorAll("button").forEach(function (x) { x.classList.toggle("on", x === b); });
+      SEARCH.root = b.dataset.root;
+      if (SEARCH.q) searchFiles();
+    });
+  });
+
+  $("btnFileSearch").addEventListener("click", searchFiles);
+  $("fileSearchInput").addEventListener("keydown", function (e) {
+    if (e.key === "Enter") { e.preventDefault(); searchFiles(); }
+  });
+
+  async function searchFiles() {
+    var q = $("fileSearchInput").value.trim();
+    if (!q) { $("fileSearchInput").focus(); toast("찾을 파일 이름을 적어 주세요.", true); return; }
+    SEARCH.q = q;
+    var box = $("searchList");
+    box.innerHTML = "";
+    box.appendChild(el("div", "empty", "찾는 중…"));
+    setText("searchCount", "–");
+    if (!S.url) { box.innerHTML = ""; box.appendChild(el("div", "empty", "PC에 연결하면 검색할 수 있어요.")); return; }
+    try {
+      var d = await api("/files/search?q=" + encodeURIComponent(q) + "&root=" + encodeURIComponent(SEARCH.root) +
+        "&max=200&depth=8", { timeout: 20000 });
+      var entries = d.entries || [];
+      setText("searchCount", (d.count || 0) + "개" + (d.truncated ? " · 일부만" : ""));
+      box.innerHTML = "";
+      if (!entries.length) {
+        box.appendChild(el("div", "empty", "\"" + q + "\" 이름으로 찾은 게 없어요."));
+        return;
+      }
+      entries.forEach(function (f) {
+        var row = el("div", "item file-item");
+        var nic = el("div", "nic", f.dir ? "📁" : (f.ext === "jpg" || f.ext === "png" ? "🖼️" : f.ext === "pdf" ? "📄" : f.ext === "zip" ? "🗜️" : "📦"));
+        var main = el("div", "main");
+        var t = el("div", "t", f.name);
+        t.title = f.rel || f.name;
+        var s2 = el("div", "s", (f.dir ? "폴더" : fmtBytes(f.size)) + " · " + (f.parent ? f.parent + "/" : "/") + " · " + (f.mtime || ""));
+        main.appendChild(t);
+        main.appendChild(s2);
+        var acts = el("div", "act");
+        if (f.dir) {
+          var open = el("button", "small primary", "폴더 열기");
+          open.addEventListener("click", function () {
+            var root = SEARCH.root;
+            setFileRoot(root);
+            loadFiles(root, f.rel);
+          });
+          acts.appendChild(open);
+        } else {
+          var dl = el("button", "small primary", "받기");
+          dl.addEventListener("click", function () { downloadFileAt(SEARCH.root, f.rel, f.name); });
+          var op = el("button", "small", "PC에서 열기");
+          op.addEventListener("click", function () {
+            api("/files/open", { method: "POST", body: { root: SEARCH.root, path: f.rel } })
+              .then(function () { toast("PC에서 열었어요"); })
+              .catch(function (e) { toast(e.message, true); });
+          });
+          acts.appendChild(dl);
+          acts.appendChild(op);
+        }
+        row.appendChild(nic);
+        row.appendChild(main);
+        row.appendChild(acts);
+        box.appendChild(row);
+      });
+    } catch (e) {
+      box.innerHTML = "";
+      box.appendChild(el("div", "empty", e.message || "검색하지 못했어요."));
+      setText("searchCount", "실패");
+    }
+  }
+
   function downloadFile(name) {
-    var rel = joinPath(S.files.path, name);
-    var url = S.url + "/files/raw?root=" + encodeURIComponent(S.files.root) + "&path=" + encodeURIComponent(rel);
+    downloadFileAt(S.files.root, joinPath(S.files.path, name), name);
+  }
+
+  function downloadFileAt(root, rel, name) {
+    var url = S.url + "/files/raw?root=" + encodeURIComponent(root) + "&path=" + encodeURIComponent(rel);
     var xhr = new XMLHttpRequest();
     var t0 = Date.now();
     $("dlBox").classList.remove("hide");
@@ -1567,9 +1656,9 @@
       box.appendChild(row);
     });
     if (UP.cancel) toast("전송을 취소했어요");
-    else if (done) { toast(done + "개 파일을 PC에 저장했어요"); loadFiles("pickleremote", ""); }
+    else if (done) { toast(done + "개 파일을 PC 바탕화면에 저장했어요"); setFileRoot("desktop"); loadFiles("desktop", ""); }
     else toast("전송에 실패했어요", true);
-    setText("upSummary", done ? done + "개 완료 · Downloads\\PickleRemote" : "큰 파일도 4MB 청크로 직통 전송");
+    setText("upSummary", done ? done + "개 완료 · PC 바탕화면" : "큰 파일도 4MB 청크로 직통 전송");
     UP.sess = null;
   }
 
@@ -1742,15 +1831,72 @@
   }
 
   $("btnAiRun").addEventListener("click", aiRun);
-  $("btnAiStop").addEventListener("click", function () {
-    if (!S.ai.running) return;
-    S.ai.stop = true;
-    $("btnAiStop").disabled = true;
-    $("btnAiStop").textContent = "멈추는 중…";
-  });
+  $("btnAiPause").addEventListener("click", function () { aiPause(); });
+  $("btnAiResume").addEventListener("click", aiResume);
+  $("btnAiStop").addEventListener("click", aiStop);
   $("aiGoal").addEventListener("keydown", function (e) {
     if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); aiRun(); }
   });
+  $("aiSteer").addEventListener("keydown", function (e) {
+    if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); aiResume(); }
+  });
+
+  function aiBadge(text, cls) {
+    var b = $("aiBadge");
+    if (!b) return;
+    b.textContent = text || "대기";
+    b.className = "badge" + (cls ? " " + cls : "");
+  }
+
+  function aiStatus(text) {
+    var el = $("aiNow");
+    if (!el) return;
+    if (!text) { el.style.display = "none"; el.textContent = ""; return; }
+    el.style.display = "block";
+    el.textContent = text;
+  }
+
+  function aiTrimLog() {
+    while (aiLog.children.length > 150) aiLog.removeChild(aiLog.firstChild);
+  }
+
+  // 일시정지: 스텝과 스텝 사이에서 멈춘다(지금 하는 동작은 끝까지 두고 멈춤).
+  function aiPause(note) {
+    if (!S.ai.running || S.ai.paused) return;
+    S.ai.paused = true;
+    $("btnAiPause").disabled = true;
+    $("btnAiPause").textContent = "일시정지됨";
+    $("aiPauseBox").classList.remove("hide");
+    $("aiSteer").value = "";
+    aiBadge("일시정지", "warn");
+    aiStatus(note || "일시정지했어요 · 화면을 직접 만져도 되고, [재개]를 누르면 그 화면에서 이어서 해요");
+    haptic(20);
+  }
+
+  // 재개: 일시정지 중 적어 둔 추가 지시를 다음 스텝에 실어 보내고, 화면을 새로 읽어 이어서 한다.
+  function aiResume() {
+    if (!S.ai.running || !S.ai.paused) return;
+    var extra = $("aiSteer").value.trim();
+    if (extra) S.ai.steering.push(extra);
+    S.ai.paused = false;
+    S.ai.resumed = true;
+    $("aiSteer").value = "";
+    $("aiPauseBox").classList.add("hide");
+    $("btnAiPause").disabled = false;
+    $("btnAiPause").textContent = "일시정지";
+    aiBadge("실행 중", "live");
+    aiStatus(extra ? "추가 지시 반영해서 이어서 해요 · " + extra : "그 화면에서 이어서 해요");
+  }
+
+  function aiStop() {
+    if (!S.ai.running) return;
+    S.ai.stop = true;
+    S.ai.paused = false;
+    $("btnAiStop").disabled = true;
+    $("btnAiStop").textContent = "멈추는 중…";
+    aiBadge("멈추는 중", "warn");
+    aiStatus("지금 동작을 마치고 멈춰요");
+  }
 
   async function aiRun() {
     if (S.ai.running) return;
@@ -1759,36 +1905,61 @@
     if (!S.url) { toast("PC에 연결해 주세요.", true); return; }
     var model = resolveModel();
     S.model = model; store.set("model", model);
-    S.ai.running = true; S.ai.stop = false; S.ai.step = 0; S.ai.history = [];
+    S.ai = { running: true, stop: false, step: 0, history: [], paused: false, steering: [], resumed: false, fails: 0 };
     aiLog.innerHTML = "";
     $("btnAiRun").disabled = true;
+    $("btnAiPause").disabled = false;
+    $("btnAiPause").textContent = "일시정지";
     $("btnAiStop").disabled = false;
     $("btnAiStop").textContent = "중지";
-    $("aiState").innerHTML = '<span class="live-dot"></span> 실행 중';
+    $("aiPauseBox").classList.add("hide");
+    aiBadge("실행 중", "live");
     var ended = "";
     var isErr = false;
 
-    while (S.ai.step < 15 && !S.ai.stop) {
+    // 스텝 제한 없음: 사용자가 중지하거나 AI가 done 을 줄 때까지 계속한다.
+    while (!S.ai.stop) {
+      if (S.ai.paused) {
+        aiBadge("일시정지", "warn");
+        aiStatus("일시정지했어요 · 화면을 직접 만져도 되고, [재개]를 누르면 그 화면에서 이어서 해요");
+        while (S.ai.paused && !S.ai.stop) await sleep(200);
+        if (S.ai.stop) break;
+      }
       S.ai.step += 1;
-      $("aiHint").textContent = "스텝 " + S.ai.step + " / 15 · 판단 중…";
+      var step = S.ai.step;
+      var steering = S.ai.steering.slice();
+      var resumed = S.ai.resumed;
+      S.ai.steering = [];
+      S.ai.resumed = false;
+      setText("aiHint", "스텝 " + step + " · 화면 보는 중");
+      aiStatus("스텝 " + step + " · 화면을 새로 보고 판단 중…");
       var r = null, failMsg = "";
       try {
         r = await api("/ai/step", {
           method: "POST",
-          timeout: 60000,
-          body: { goal: goal, model: model, history: S.ai.history.slice(-5), step: S.ai.step }
+          timeout: 70000,
+          body: {
+            goal: goal, model: model, history: S.ai.history.slice(-10),
+            step: step, steering: steering, resumed: resumed
+          }
         });
       } catch (e) {
         failMsg = e.message || "AI 스텝 실패";
         r = e.payload || null;
       }
+      if (S.ai.stop) break;
       if (!r || r.ok === false) {
         var msg = failMsg || (r && r.error) || "AI 스텝 실패";
-        aiAdd(S.ai.step, (r && r.thought) || "", r && r.action ? fmtAction(r.action) : "", msg, "err");
+        aiAdd(step, (r && r.thought) || "", r && r.action ? fmtAction(r.action) : "", msg, "err");
         S.ai.history.push({ action: { type: "failed" }, thought: "", result: "실패: " + msg });
         if (/액션을 주지 않았|JSON/.test(msg)) { await sleep(300); continue; }
-        ended = msg; isErr = true; break;
+        S.ai.fails += 1;
+        if (S.ai.fails >= 4) { ended = msg; isErr = true; break; }
+        aiStatus("잠깐 실패했어요 · 다시 시도 중 (" + S.ai.fails + "/4)");
+        await sleep(1200 * S.ai.fails);
+        continue;
       }
+      S.ai.fails = 0;
       if (r.image_b64) applyB64(r.image_b64, r.w, r.h);
       var label = fmtAction(r.action);
       var resText = "";
@@ -1797,21 +1968,33 @@
         resText = er.bg ? "백그라운드 실행" : "exit " + (er.exit_code == null ? "?" : er.exit_code);
         var out = er.stdout || er.stderr;
         if (out) resText += " · " + String(out).replace(/\s+/g, " ").slice(0, 100);
+      } else if (r.action && r.action.type === "wait") {
+        resText = (r.action.seconds || 1.5) + "초 대기 · 화면이 멈출 때까지";
       } else if (r.exec_result && r.exec_result.ok === false) {
         resText = r.exec_result.error || "실행 실패";
       }
-      aiAdd(S.ai.step, r.thought, label, resText + (r.elapsed ? " · " + r.elapsed + "s" : ""), r.done ? "done" : "", r.image_b64);
+      if (r.repeat_streak >= 3) resText += (resText ? " · " : "") + "같은 동작 " + r.repeat_streak + "번째라 다른 방법으로 바꿔요";
+      aiAdd(step, r.thought, label, resText + (r.elapsed ? " · " + r.elapsed + "s" : ""), r.done ? "done" : "", r.image_b64);
+      aiTrimLog();
       S.ai.history.push({ action: r.action, thought: r.thought, result: resText || "ok" });
-      $("aiHint").textContent = "스텝 " + S.ai.step + " · " + (r.thought || label);
+      if (S.ai.history.length > 60) S.ai.history = S.ai.history.slice(-40);
+      setText("aiHint", "스텝 " + step + " · " + (r.thought || label || "진행 중"));
+      aiStatus("스텝 " + step + " · 지금 " + (label || "판단") + (r.thought ? " · " + r.thought : ""));
       if (r.done) { ended = r.message || "완료했어요."; break; }
-      await sleep(250);
+      await sleep(150);
     }
-    if (!ended) ended = S.ai.stop ? "중지했어요 (스텝 " + S.ai.step + ")." : "15스텝을 다 썼어요.";
-    S.ai.running = false; S.ai.stop = false;
+    var stopped = S.ai.stop;
+    if (!ended) ended = stopped ? "중지했어요 (스텝 " + S.ai.step + "까지 했어요)" : "끝났어요.";
+    S.ai.running = false; S.ai.stop = false; S.ai.paused = false;
     $("btnAiRun").disabled = false;
+    $("btnAiPause").disabled = true;
+    $("btnAiPause").textContent = "일시정지";
     $("btnAiStop").disabled = true;
-    $("aiState").textContent = "";
-    $("aiHint").textContent = ended;
+    $("btnAiStop").textContent = "중지";
+    $("aiPauseBox").classList.add("hide");
+    aiBadge(stopped ? "중지됨" : (isErr ? "오류" : "완료"), stopped ? "" : (isErr ? "err" : "ok"));
+    setText("aiHint", ended);
+    aiStatus(ended);
     toast(ended, !!isErr);
   }
   function sleep(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }

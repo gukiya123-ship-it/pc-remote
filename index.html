@@ -425,41 +425,16 @@
   <button data-tab="windows">🪟 창</button>
   <button data-tab="files">📁 파일</button>
   <button data-tab="remote">🎛️ 리모컨</button>
-  <button data-tab="ai">🤖 AI</button>
-  <button data-tab="term">⌨️ 명령</button>
   <button data-tab="settings">⚙️ 설정</button>
 </nav>
 
 <main class="layout">
   <!-- ================= 화면 ================= -->
   <section class="pane active" id="pane-screen">
-    <div class="card" id="dashCard">
-      <h2>PC 상태 <span class="sub" id="dashHost">–</span><span class="spacer"></span><span class="badge" id="dashAge">–</span></h2>
-      <div class="chips">
-        <div class="chip" id="chipCpu"><span class="lbl">CPU</span><b id="vCpu">–<small>%</small></b><span class="bar"><i id="barCpu"></i></span></div>
-        <div class="chip" id="chipRam"><span class="lbl">RAM</span><b id="vRam">–<small>%</small></b><span class="bar"><i id="barRam"></i></span><span class="txt" id="tRam">–</span></div>
-        <div class="chip" id="chipDisk"><span class="lbl">디스크</span><b id="vDisk">–<small>%</small></b><span class="bar"><i id="barDisk"></i></span><span class="txt" id="tDisk">–</span></div>
-        <div class="chip bat" id="chipBat"><span class="lbl">배터리</span><b id="vBat">–</b><span class="bar"><i id="barBat"></i></span><span class="txt" id="tBat">–</span></div>
-        <div class="chip" id="chipPing"><span class="lbl">지연</span><b id="vPing">–<small>ms</small></b><span class="txt" id="tPing">직통</span></div>
-        <div class="chip" id="chipWin"><span class="lbl">활성 창</span><b id="vWin" style="font-size:12px;line-height:1.25;white-space:normal">–</b><span class="txt" id="tWin">–</span></div>
-      </div>
-      <div class="hostline" id="hostLine"><span>PC에 연결하는 중…</span></div>
-    </div>
-
-    <div class="card" id="scCard">
-      <h2>⚡ 바로가기 <span class="sub" id="scHint">eClass · 포털 · YouTube</span><span class="spacer"></span>
-        <button class="small" id="btnScEdit">편집</button>
-      </h2>
-      <div class="shortcuts" id="scList"></div>
-      <div class="hide" id="scForm" style="margin-top:9px">
-        <input type="text" id="scName" placeholder="이름 (예: eClass)" autocomplete="off">
-        <input type="text" id="scUrl" placeholder="https://..." inputmode="url" autocapitalize="off" spellcheck="false" style="margin-top:6px">
-        <div class="row" style="margin-top:7px"><button class="primary" id="btnScSave">추가</button><button id="btnScCancel">취소</button></div>
-      </div>
-    </div>
-
+    <!-- ① 화면 -->
     <div class="screen-stage" id="screenStage">
       <div class="card" style="padding:10px">
+        <h2>🖥️ 실시간 화면 <span class="sub">터치·드래그 조작</span></h2>
         <div class="screen-tools">
           <div class="seg" id="modeSeg" role="group" aria-label="화질 모드">
             <button data-mode="turbo" class="on">터보</button>
@@ -546,6 +521,45 @@
         <button id="btnPadWheelDown">휠 ↓</button>
       </div>
     </div>
+
+    <!-- ③ 글자입력 -->
+    <div class="card">
+      <h2>⌨️ 글자 입력</h2>
+      <input type="text" id="typeText" placeholder="PC에 입력할 내용 (한글 OK)" autocomplete="off">
+      <div class="row" style="margin-top:8px">
+        <button class="primary" id="btnType">입력</button>
+        <button id="btnTypeEnter">입력 + Enter</button>
+        <span class="hint">한글은 클립보드로 붙여넣어 입력해요.</span>
+      </div>
+    </div>
+
+    <!-- ④ AI 자동조작 -->
+    <div class="card" id="aiCard">
+      <h2>🤖 AI 자동조작 <span class="sub" id="aiHint">스텝 제한 없음</span><span class="spacer"></span><span class="badge" id="aiBadge">대기</span></h2>
+      <textarea id="aiGoal" rows="2" placeholder="예: 크롬 열어서 네이버에서 오늘 날씨 검색해줘" spellcheck="false"></textarea>
+      <div class="row" style="margin-top:8px">
+        <select id="aiModel" style="flex:1 1 170px;min-width:0"></select>
+        <button class="small" id="btnAiModels">목록 새로고침</button>
+      </div>
+      <input type="text" id="aiCustom" class="hide" placeholder="모델 ID 직접 입력 (예: claude-haiku-5.5)" style="margin-top:7px" autocomplete="off" spellcheck="false">
+      <div class="row" style="margin-top:8px">
+        <button class="primary" id="btnAiRun">AI 실행</button>
+        <button id="btnAiPause" disabled>일시정지</button>
+        <button id="btnAiStop" disabled>중지</button>
+      </div>
+      <div class="statusline" id="aiNow" style="display:none"></div>
+      <div class="hide" id="aiPauseBox">
+        <div class="warnbox" style="margin-top:9px">일시정지했어요. PC 화면을 직접 만져도 되고, 아래에 추가 지시를 적고 [재개]를 누르면 지금 화면에서 이어서 해요.</div>
+        <textarea id="aiSteer" rows="2" placeholder="예: 방금 내가 로그인했어. 이어서 진행해줘" spellcheck="false" style="margin-top:7px"></textarea>
+        <div class="row" style="margin-top:7px">
+          <button class="primary" id="btnAiResume">재개</button>
+          <span class="hint">지시 없이 그냥 재개해도 돼요.</span>
+        </div>
+      </div>
+      <p class="hint" style="margin:8px 0 0">AI가 보내는 클릭·입력·실행은 PC에 바로 적용돼요. 스텝 제한 없이 끝날 때까지 하고, [일시정지]·[중지]로 언제든 멈춰요.</p>
+      <div class="ai-log" id="aiLog"></div>
+    </div>
+
   </section>
 
   <div class="panes">
@@ -576,7 +590,27 @@
           <div class="progline"><span id="upSpeed">–</span><span id="upEta"></span></div>
         </div>
         <div class="list" id="upDone" style="margin-top:9px"></div>
-        <p class="hint" id="upWhere" style="margin:8px 0 0">저장 위치: PC의 Downloads\PickleRemote</p>
+        <p class="hint" id="upWhere" style="margin:8px 0 0">저장 위치: PC 바탕화면</p>
+      </div>
+
+
+      <div class="card" id="fileSearchCard">
+        <h2>🔍 PC 파일 검색 <span class="sub" id="searchCount">–</span></h2>
+        <div class="row">
+          <input type="text" id="fileSearchInput" placeholder="파일 이름 일부 (예: 견적서, report)" autocomplete="off" spellcheck="false" style="flex:1 1 180px;min-width:0">
+          <button class="primary" id="btnFileSearch">검색</button>
+        </div>
+        <div class="row tight" style="margin-top:7px">
+          <span class="hint">검색 위치</span>
+          <div class="seg" id="searchRootSeg">
+            <button data-root="desktop" class="on">바탕화면</button>
+            <button data-root="downloads">다운로드</button>
+            <button data-root="documents">문서</button>
+            <button data-root="home">홈</button>
+          </div>
+        </div>
+        <div class="list" id="searchList" style="margin-top:9px"></div>
+        <p class="hint" style="margin:8px 0 0">이름 일부로 찾아요. 결과에서 바로 받거나 그 폴더를 열 수 있어요.</p>
       </div>
 
       <div class="card">
@@ -584,8 +618,8 @@
           <button class="small" id="btnFileRefresh">새로고침</button>
         </h2>
         <div class="roots" id="fileRoots">
-          <button data-root="desktop">바탕화면</button>
-          <button data-root="downloads" class="on">다운로드</button>
+          <button data-root="desktop" class="on">바탕화면</button>
+          <button data-root="downloads">다운로드</button>
           <button data-root="documents">문서</button>
           <button data-root="pickleremote">PickleRemote</button>
           <button data-root="home">홈</button>
@@ -604,6 +638,19 @@
 
     <!-- ================= 리모컨 ================= -->
     <section class="pane" id="pane-remote">
+      <div class="card" id="scCard">
+        <h2>⚡ 바로가기 <span class="sub" id="scHint">eClass · 포털 · YouTube</span><span class="spacer"></span>
+          <button class="small" id="btnScEdit">편집</button>
+        </h2>
+        <div class="shortcuts" id="scList"></div>
+        <div class="hide" id="scForm" style="margin-top:9px">
+          <input type="text" id="scName" placeholder="이름 (예: eClass)" autocomplete="off">
+          <input type="text" id="scUrl" placeholder="https://..." inputmode="url" autocapitalize="off" spellcheck="false" style="margin-top:6px">
+          <div class="row" style="margin-top:7px"><button class="primary" id="btnScSave">추가</button><button id="btnScCancel">취소</button></div>
+        </div>
+      </div>
+
+
       <div class="card">
         <h2>🔊 볼륨·미디어</h2>
         <div class="quick-grid">
@@ -642,16 +689,6 @@
       </div>
 
       <div class="card">
-        <h2>⌨️ 글자 입력</h2>
-        <input type="text" id="typeText" placeholder="PC에 입력할 내용 (한글 OK)" autocomplete="off">
-        <div class="row" style="margin-top:8px">
-          <button class="primary" id="btnType">입력</button>
-          <button id="btnTypeEnter">입력 + Enter</button>
-          <span class="hint">한글은 클립보드로 붙여넣어 입력해요.</span>
-        </div>
-      </div>
-
-      <div class="card">
         <h2>📋 클립보드 <span class="sub" id="clipInfo">–</span></h2>
         <textarea id="clipText" rows="5" placeholder="PC 클립보드 내용이 여기 보여요. 고쳐서 다시 보낼 수도 있어요." spellcheck="false"></textarea>
         <div class="row" style="margin-top:8px">
@@ -664,30 +701,7 @@
           <button class="small ghost" id="btnClipRead">폰 클립보드에서</button>
         </div>
       </div>
-    </section>
 
-    <!-- ================= AI ================= -->
-    <section class="pane" id="pane-ai">
-      <div class="card">
-        <h2>🤖 AI 자동 조작 <span class="sub" id="aiState"></span></h2>
-        <textarea id="aiGoal" rows="2" placeholder="예: 크롬 열어서 네이버에서 오늘 날씨 검색해줘" spellcheck="false"></textarea>
-        <div class="row" style="margin-top:8px">
-          <select id="aiModel" style="flex:1 1 170px;min-width:0"></select>
-          <button class="small" id="btnAiModels">목록 새로고침</button>
-        </div>
-        <input type="text" id="aiCustom" class="hide" placeholder="모델 ID 직접 입력 (예: claude-haiku-5.5)" style="margin-top:7px" autocomplete="off" spellcheck="false">
-        <div class="row" style="margin-top:8px">
-          <button class="primary" id="btnAiRun">AI 실행</button>
-          <button id="btnAiStop" disabled>중지</button>
-          <span class="hint" id="aiHint">최대 15스텝 · 매 스텝 화면을 새로 봐요</span>
-        </div>
-        <p class="hint" style="margin:7px 0 0">AI가 보내는 클릭·입력·실행은 PC에 바로 적용돼요. 필요하면 [중지]로 끊어 주세요.</p>
-        <div class="ai-log" id="aiLog"></div>
-      </div>
-    </section>
-
-    <!-- ================= 명령 ================= -->
-    <section class="pane" id="pane-term">
       <div class="card">
         <h2>⌨️ 원격 명령 <span class="sub">cmd / PowerShell</span></h2>
         <div class="row" style="margin-bottom:7px">
@@ -708,6 +722,37 @@
 
     <!-- ================= 설정 ================= -->
     <section class="pane" id="pane-settings">
+      <div class="card" id="dashCard">
+        <h2>PC 상태 <span class="sub" id="dashHost">–</span><span class="spacer"></span><span class="badge" id="dashAge">–</span></h2>
+        <div class="chips">
+          <div class="chip" id="chipCpu"><span class="lbl">CPU</span><b id="vCpu">–<small>%</small></b><span class="bar"><i id="barCpu"></i></span></div>
+          <div class="chip" id="chipRam"><span class="lbl">RAM</span><b id="vRam">–<small>%</small></b><span class="bar"><i id="barRam"></i></span><span class="txt" id="tRam">–</span></div>
+          <div class="chip" id="chipDisk"><span class="lbl">디스크</span><b id="vDisk">–<small>%</small></b><span class="bar"><i id="barDisk"></i></span><span class="txt" id="tDisk">–</span></div>
+          <div class="chip bat" id="chipBat"><span class="lbl">배터리</span><b id="vBat">–</b><span class="bar"><i id="barBat"></i></span><span class="txt" id="tBat">–</span></div>
+          <div class="chip" id="chipPing"><span class="lbl">지연</span><b id="vPing">–<small>ms</small></b><span class="txt" id="tPing">직통</span></div>
+          <div class="chip" id="chipWin"><span class="lbl">활성 창</span><b id="vWin" style="font-size:12px;line-height:1.25;white-space:normal">–</b><span class="txt" id="tWin">–</span></div>
+        </div>
+        <div class="hostline" id="hostLine"><span>PC에 연결하는 중…</span></div>
+      </div>
+
+      <div class="card">
+        <h2>🖥️ PC 에이전트</h2>
+        <div class="warnbox hide" id="legacyBox" style="margin-top:0">
+          PC 에이전트가 3.0 미만이에요. 새 파일을 한 번만 덮어쓰면 그다음부터는 자동 업데이트돼요.
+          <div style="margin-top:7px"><a id="legacyLink" href="https://gukiya123-ship-it.github.io/pc-remote/pc-agent.py" download="pc-agent.py" style="font-weight:800">pc-agent.py 내려받기</a> → 기존 파일에 덮어쓰고 다시 실행</div>
+        </div>
+        <div class="kv"><span>버전</span><b id="agentVer">–</b></div>
+        <div class="kv"><span>호스트</span><b id="agentHost">–</b></div>
+        <div class="kv"><span>업데이트</span><b id="updateState">–</b></div>
+        <div class="row" style="margin-top:9px">
+          <button id="btnUpdateCheck">업데이트 확인</button>
+          <button class="primary" id="btnUpdateApply">지금 업데이트</button>
+        </div>
+        <p class="hint" style="margin:8px 0 0">새 버전은 PC가 켜질 때 자동으로 받아 재시작해요. 여기서는 바로 확인·적용만 해요.</p>
+        <p class="hint" style="margin:6px 0 0"><a id="agentDownload" href="https://gukiya123-ship-it.github.io/pc-remote/pc-agent.py" download="pc-agent.py" style="font-weight:800">pc-agent.py 수동 내려받기</a> · 자동 업데이트가 막히면 이 파일을 덮어쓰고 다시 실행</p>
+        <div class="statusline" id="updateInfo" style="display:none"></div>
+      </div>
+
       <div class="card">
         <h2>🔗 연결</h2>
         <div class="statusline" id="connStatus">PC 주소를 찾는 중…</div>
@@ -729,22 +774,6 @@
         <div class="diaglog" id="diagLog" style="display:none"></div>
       </div>
 
-      <div class="card">
-        <h2>🖥️ PC 에이전트</h2>
-        <div class="warnbox hide" id="legacyBox" style="margin-top:0">
-          PC 에이전트가 3.0 미만이에요. 새 파일을 한 번만 덮어쓰면 그다음부터는 자동 업데이트돼요.
-          <div style="margin-top:7px"><a id="legacyLink" href="https://gukiya123-ship-it.github.io/pc-remote/pc-agent.py" download="pc-agent.py" style="font-weight:800">pc-agent.py 내려받기</a> → 기존 파일에 덮어쓰고 다시 실행</div>
-        </div>
-        <div class="kv"><span>버전</span><b id="agentVer">–</b></div>
-        <div class="kv"><span>호스트</span><b id="agentHost">–</b></div>
-        <div class="kv"><span>업데이트</span><b id="updateState">–</b></div>
-        <div class="row" style="margin-top:9px">
-          <button id="btnUpdateCheck">업데이트 확인</button>
-          <button class="primary" id="btnUpdateApply">지금 업데이트</button>
-        </div>
-        <p class="hint" style="margin:8px 0 0">새 버전은 PC가 켜질 때 자동으로 받아 재시작해요. 여기서는 바로 확인·적용만 해요.</p>
-        <div class="statusline" id="updateInfo" style="display:none"></div>
-      </div>
 
       <div class="card">
         <h2>📲 앱으로 설치</h2>
@@ -764,7 +793,7 @@
 
       <div class="card">
         <h2>ℹ️ 정보</h2>
-        <div class="kv"><span>앱</span><b>PC 원격제어 3.2</b></div>
+        <div class="kv"><span>앱</span><b>PC 원격제어 3.3</b></div>
         <div class="kv"><span>연결 방식</span><b>WebSocket 직통</b></div>
         <div class="kv"><span>주소</span><b id="infoUrl" style="max-width:60%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">–</b></div>
       </div>
@@ -773,6 +802,6 @@
 </main>
 
 <div class="toast" id="toast"></div>
-<script src="./app.js?v=3.2.0"></script>
+<script src="./app.js?v=3.3.0"></script>
 </body>
 </html>

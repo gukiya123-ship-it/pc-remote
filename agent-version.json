@@ -1,5 +1,5 @@
 {
-  "version": "3.1.1",
+  "version": "3.2.0",
   "url": "https://gukiya123-ship-it.github.io/pc-remote/pc-agent.py",
-  "notes": "WebSocket 직통·raw 업로드·바로가기(open_url)·프로 기능 (별도 저장소 pc-remote 로 이전)"
+  "notes": "파일 검색(/files/search)·기본 저장 위치 바탕화면(Desktop)·AI 무제한 스텝+일시정지/추가 지시+팝업 우선 닫기·로딩 대기·반복 탈출"
 }

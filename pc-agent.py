@@ -19,8 +19,8 @@ cloudflared 가 없으면 안내만 남기고 로컬 서버는 계속 돈다.
   - CORS 전면 허용(브라우저 GitHub Pages 앱에서 바로 호출)
   - /ws        순수 표준라이브러리 WebSocket: 화면 프레임 푸시 + 조작 이벤트 0-오버헤드
   - /frame.jpg raw JPEG · /act 조작 후 raw JPEG 즉시 반환(1왕복)
-  - /upload_raw raw 바이너리 직통 업로드(4MB 청크, 진행률) → Downloads\\PickleRemote
-  - /files/raw PC→폰 직통 바이너리 다운로드, /ai/step · /ai/models
+  - /upload_raw raw 바이너리 직통 업로드(4MB 청크, 진행률) → PC 바탕화면(Desktop)
+  - /files/raw PC→폰 직통 바이너리 다운로드, /files/search 파일명 검색, /ai/step · /ai/models
   - /screenshot JSON(mode · since 해시로 "화면 그대로" 스킵)
   - /sysinfo /windows /window_action /clipboard /files/list /files/open /quick /shell
   - 조작 직후 0.12초 뒤 새 화면을 같은 응답에 담음(2왕복 → 1왕복)
@@ -41,6 +41,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
@@ -51,7 +52,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
 APP_NAME = "pickle-pc-agent"
-VERSION = "3.1"
+VERSION = "3.2"
 PORT = 8765
 MAX_JPEG_BYTES = 170 * 1024  # 미니앱 응답 상한(192KB) 안쪽으로 유지
 
@@ -95,8 +96,10 @@ TOKEN = ""
 TOKENS = []  # 지금 허용하는 토큰들(토큰 파일 값 + 내장 기본값)
 
 # ---------------------------------------------------------------- 파일 받기
-# 휴대폰 미니앱이 90KB 조각으로 나눠 보낸 파일을 이어 붙여 Downloads\PickleRemote 에 둔다.
-DOWNLOAD_SUBDIR = ("Downloads", "PickleRemote")
+# 휴대폰이 보낸 파일은 PC 바탕화면(Desktop)에 바로 둔다.
+# OneDrive 로 바탕화면이 리다이렉트된 PC면 그 바탕화면(~/OneDrive/Desktop, ~/OneDrive/바탕 화면)을 쓴다.
+DOWNLOAD_SUBDIR = ("Downloads", "PickleRemote")  # 3.1.x 가 쓰던 폴더(옛 파일 보기용)
+DESKTOP_CANDIDATES = ("OneDrive/Desktop", "OneDrive/바탕 화면", "Desktop", "바탕 화면")
 UPLOAD_ID_RE = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
 UPLOAD_DIR_NAME = ".incoming"
 MAX_UPLOAD_BYTES = 512 * 1024 * 1024  # 파일 하나 상한
@@ -943,21 +946,67 @@ def do_exec(cmd, bg=False):
 
 
 # ------------------------------------------------------------------ 파일 받기
-def downloads_dir():
-    """저장 폴더: ~/Downloads/PickleRemote (없으면 만든다).
+def _windows_desktop():
+    """Windows 셸이 실제로 쓰는 바탕화면 경로(OneDrive 리다이렉션까지 반영)."""
+    if os.name != "nt":
+        return ""
+    try:
+        import ctypes
 
-    PC_AGENT_DOWNLOAD_DIR 환경변수로 바꿀 수 있다(테스트·다른 드라이브).
+        buf = ctypes.create_unicode_buffer(260)
+        fn = ctypes.windll.shell32.SHGetFolderPathW
+        fn.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_uint, ctypes.c_wchar_p]
+        fn.restype = ctypes.c_long
+        # CSIDL_DESKTOPDIRECTORY = 0x0010
+        if fn(None, 0x0010, None, 0, buf) == 0 and buf.value:
+            return os.path.abspath(buf.value)
+    except Exception:
+        return ""
+    return ""
+
+
+def desktop_dir():
+    """업로드 기본 저장 위치: PC 바탕화면(없으면 만든다).
+
+    PC_AGENT_UPLOAD_DIR(예전 이름 PC_AGENT_DOWNLOAD_DIR) 환경변수로 바꿀 수 있다.
     """
-    override = os.environ.get("PC_AGENT_DOWNLOAD_DIR", "").strip()
-    folder = os.path.abspath(override) if override else os.path.join(
-        os.path.expanduser("~"), *DOWNLOAD_SUBDIR
-    )
-    os.makedirs(folder, exist_ok=True)
+    override = (
+        os.environ.get("PC_AGENT_UPLOAD_DIR") or os.environ.get("PC_AGENT_DOWNLOAD_DIR") or ""
+    ).strip()
+    if override:
+        folder = os.path.abspath(override)
+    else:
+        folder = _windows_desktop()
+        if not folder:
+            home = os.path.expanduser("~")
+            for name in DESKTOP_CANDIDATES:
+                path = os.path.join(home, *name.split("/"))
+                if os.path.isdir(path):
+                    folder = path
+                    break
+        folder = folder or os.path.join(os.path.expanduser("~"), "Desktop")
+    try:
+        os.makedirs(folder, exist_ok=True)
+    except OSError:
+        # 읽기 전용이어도 경로는 돌려준다(업로드에서 진짜 오류를 알려 준다).
+        pass
     return folder
 
+
+def downloads_dir():
+    """(예전 이름) 업로드 저장 위치 = 바탕화면."""
+    return desktop_dir()
+
+
+def legacy_downloads_dir():
+    """3.1.x 가 쓰던 ~/Downloads/PickleRemote — 있으면 옛 파일 보기용으로만 보여 준다."""
+    folder = os.path.join(os.path.expanduser("~"), *DOWNLOAD_SUBDIR)
+    return folder if os.path.isdir(folder) else ""
+
+
 def incoming_dir():
-    """조각을 잠시 모아 두는 폴더. 같은 드라이브라 마지막 이동이 빠르다."""
-    folder = os.path.join(downloads_dir(), UPLOAD_DIR_NAME)
+    """조각을 잠시 모아 두는 폴더. 바탕화면을 지저분하게 두지 않으려고 임시 폴더에 둔다."""
+    folder = os.path.join(tempfile.gettempdir(), "pickle-pc-agent-incoming")
     os.makedirs(folder, exist_ok=True)
     return folder
 
@@ -1139,8 +1188,12 @@ def upload_chunk(body):
 
     try:
         os.replace(part, target)
-    except OSError as exc:
-        raise RuntimeError("파일을 저장하지 못했습니다: {}".format(exc))
+    except OSError:
+        # 임시 폴더와 바탕화면이 다른 드라이브면 os.replace 가 실패한다.
+        try:
+            shutil.move(part, target)
+        except OSError as exc:
+            raise RuntimeError("파일을 저장하지 못했습니다: {}".format(exc))
     log("[upload] 저장:", target, "({} bytes)".format(size))
     result = {
         "ok": True,
@@ -1159,7 +1212,7 @@ def upload_chunk(body):
     return result
 
 def do_open_downloads():
-    """PC에서 PickleRemote 폴더를 탐색기로 연다."""
+    """PC에서 파일을 받는 폴더(바탕화면)를 탐색기로 연다."""
     folder = downloads_dir()
     try:
         if os.name == "nt":
@@ -1753,10 +1806,10 @@ def _pick_dir(*candidates):
 
 def file_roots():
     return {
-        "desktop": _pick_dir("Desktop", "OneDrive/Desktop", "OneDrive/바탕 화면", "바탕 화면"),
+        "desktop": desktop_dir(),
         "downloads": _pick_dir("Downloads", "OneDrive/Downloads", "다운로드"),
         "documents": _pick_dir("Documents", "OneDrive/Documents", "OneDrive/문서", "문서"),
-        "pickleremote": downloads_dir(),
+        "pickleremote": legacy_downloads_dir(),
         "home": os.path.expanduser("~"),
     }
 
@@ -1821,6 +1874,115 @@ def list_files(root="downloads", rel="", limit=MAX_LIST):
         "entries": entries[:limit],
         "count": len(entries),
         "truncated": len(entries) > limit,
+    }
+
+
+MAX_SEARCH = 200
+SEARCH_MAX_DEPTH = 8
+SEARCH_BUDGET = 5.0
+SEARCH_MAX_SCAN = 60_000
+SEARCH_HEAVY_DIRS = {
+    "appdata", "node_modules", "__pycache__", "system volume information",
+    "windows", "program files", "program files (x86)", "programdata",
+    ".git", ".gradle", ".cache", ".npm", "venv", ".venv",
+}
+
+
+def search_files(root="desktop", query="", limit=MAX_SEARCH, depth=SEARCH_MAX_DEPTH, rel=""):
+    """파일명 검색: root 아래를 훑어 이름에 검색어가 모두 들어간 항목을 돌려준다.
+
+    안전장치: 최대 개수(MAX_SEARCH), 최대 깊이(SEARCH_MAX_DEPTH),
+    시간 예산(SEARCH_BUDGET), 훑는 항목 수(SEARCH_MAX_SCAN).
+    """
+    q = " ".join(str(query or "").split())[:80]
+    if not q:
+        raise ValueError("검색어를 입력해 주세요.")
+    tokens = [t.lower() for t in q.split(" ")]
+    try:
+        limit = max(1, min(MAX_SEARCH, int(limit)))
+    except (TypeError, ValueError):
+        limit = MAX_SEARCH
+    try:
+        depth = max(1, min(SEARCH_MAX_DEPTH, int(depth)))
+    except (TypeError, ValueError):
+        depth = SEARCH_MAX_DEPTH
+
+    start_path, key, base = _resolve_path(root, rel)
+    if not os.path.isdir(start_path):
+        raise ValueError("폴더가 아닙니다: {}".format(rel or root))
+
+    deadline = time.monotonic() + SEARCH_BUDGET
+    entries = []
+    scanned = 0
+    truncated = False
+    timed_out = False
+
+    def add(name, path, is_dir):
+        nonlocal truncated
+        try:
+            st = os.stat(path)
+        except OSError:
+            return
+        rel_path = os.path.relpath(path, base).replace(os.sep, "/")
+        if rel_path == ".":
+            rel_path = ""
+        entries.append({
+            "name": name[:160],
+            "dir": bool(is_dir),
+            "size": 0 if is_dir else int(st.st_size),
+            "mtime": datetime.fromtimestamp(st.st_mtime, KST).strftime("%Y-%m-%d %H:%M"),
+            "ext": ("" if is_dir else os.path.splitext(name)[1].lower().lstrip("."))[:8],
+            "rel": rel_path,
+            "parent": "/".join(rel_path.split("/")[:-1]),
+        })
+        if len(entries) >= limit:
+            truncated = True
+
+    for dirpath, dirnames, filenames in os.walk(start_path, followlinks=False):
+        if time.monotonic() > deadline:
+            truncated = True
+            timed_out = True
+            break
+        depth_now = 0 if dirpath == start_path else os.path.relpath(dirpath, start_path).count(os.sep) + 1
+        keep = []
+        for d in dirnames:
+            low = d.lower()
+            if d.startswith((".", "$")) or low in SEARCH_HEAVY_DIRS:
+                continue
+            keep.append(d)
+        dirnames[:] = keep if depth_now < depth else []
+        try:
+            names = [(d, True) for d in dirnames]
+            names += [(f, False) for f in filenames]
+        except OSError:
+            continue
+        names.sort(key=lambda x: (0 if x[1] else 1, x[0].lower()))
+        for name, is_dir in names:
+            scanned += 1
+            if scanned > SEARCH_MAX_SCAN:
+                truncated = True
+                break
+            low = name.lower()
+            if all(tok in low for tok in tokens):
+                add(name, os.path.join(dirpath, name), is_dir)
+                if len(entries) >= limit:
+                    break
+        if len(entries) >= limit or scanned > SEARCH_MAX_SCAN:
+            break
+
+    entries.sort(key=lambda e: (0 if e["dir"] else 1, e["name"].lower()))
+    return {
+        "ok": True,
+        "query": q,
+        "root": key,
+        "path": rel or "",
+        "abs": start_path,
+        "entries": entries,
+        "count": len(entries),
+        "scanned": scanned,
+        "depth": depth,
+        "truncated": truncated or timed_out,
+        "timed_out": timed_out,
     }
 
 
@@ -2328,7 +2490,7 @@ def handle_upload_raw(h):
     """POST /upload_raw — application/octet-stream 본문을 PC 에 바로 저장.
 
     X-Filename, X-Upload-Id(선택), X-Offset, X-Total 헤더로 4MB 쌤크를 이어 붙인다.
-    마지막 조각이면 Downloads\\PickleRemote 에 최종 이름으로 옮긴다.
+    마지막 조각이면 바탕화면(Desktop)에 최종 이름으로 옮긴다.
     """
     from urllib.parse import unquote
 
@@ -2390,7 +2552,10 @@ def handle_upload_raw(h):
     out = {"ok": True, "name": name, "received": received, "total": total, "done": done}
     if done or not total:
         target = unique_path(downloads_dir(), name)
-        os.replace(part, target)
+        try:
+            os.replace(part, target)
+        except OSError:
+            shutil.move(part, target)
         out.update(done=True, size=received, saved_path=target, dir=downloads_dir())
         log("[upload_raw] 저장:", target, "({} bytes)".format(received))
     return out
@@ -2431,7 +2596,7 @@ def serve_file_raw(h, query):
 
 
 # ------------------------------------------------------------------ 자기 업데이트
-AGENT_VERSION = "3.1.1"
+AGENT_VERSION = "3.2.0"
 UPDATE_BASE = os.environ.get(
     "PC_AGENT_UPDATE_BASE", "https://gukiya123-ship-it.github.io/pc-remote"
 ).rstrip("/")
@@ -2572,7 +2737,8 @@ Return ONLY one JSON object, no prose, no markdown fence. Exactly one of these s
 {"thought":"...","action":"type","text":"검색어","enter":true}
 {"thought":"...","action":"hotkey","keys":["win","d"]}
 {"thought":"...","action":"scroll","dy":-300}
-{"thought":"...","action":"exec","cmd":"start chrome","bg":true}
+{"thought":"...","action":"exec","cmd":"start chrome https://...","bg":true}
+{"thought":"...","action":"wait","seconds":2}
 {"thought":"...","action":"done","message":"완료 요약"}
 
 Rules:
@@ -2580,11 +2746,35 @@ Rules:
 - button is "left", "right" or "double".
 - keys are lowercase key names, e.g. ["ctrl","t"], ["win","d"], ["enter"].
 - dy negative scrolls up, positive scrolls down.
-- Use "exec" to launch programs, e.g. start chrome / start notepad.
+- Use "exec" to launch programs or open a page directly, e.g. start chrome https://eclass3.cau.ac.kr / start notepad / explorer .
+- Use "wait" only when the screen is clearly still loading (spinner, blank window, "불러오는 중"); the agent already waits for the screen to settle after each action, so prefer acting.
+- The screenshot is the PC screen right now, captured after the previous action finished and the screen stopped changing. Decide from what you see in it, never from what you remember.
+- There is NO step limit. Keep working until the goal is really done or it is clearly impossible. Never stop early to save steps or tokens; the run only ends on "done" (or when the user stops it).
+- The goal is usually Korean. Write "thought" and "message" in Korean, one short sentence.
+
+Finishing:
 - Use "done" when the goal is achieved, or when it is clearly impossible; explain briefly in message.
-- Do not repeat a step that already failed. Look at the screenshot and the history.
-- If your last action did not change the screen, do something different next.
-- The goal is usually Korean. Write "thought" and "message" in Korean, one short sentence."""
+- Before "done", verify the end state on the screenshot (the page really shows the result, the text is in the field, the file is on the desktop). If it does not, fix it first.
+- Never end by telling the user to click something you could have clicked.
+
+When something gets in the way (popups, ads, extra windows):
+- Ads, promo or event popups, update and rating prompts, cookie/consent banners and start-page tabs are not part of the task. Close them first, then continue the task on the screen underneath.
+- Prefer the control that keeps it away: 오늘 하루 보지 않기 / 다시 보지 않기 / Don't show again beats a plain X when both are there.
+- If the X only opens the ad or a store page, leave it with Esc / Alt+F4 and close it with the skip or "나중에" control instead.
+- A dialog your own task opened (a save dialog, a permission prompt, a confirm, a form) is not an interruption: leave it alone and finish what it asks.
+- If the same popup comes back after you closed it twice, stop fighting it: take another route (open the site directly with exec, use a keyboard shortcut, another window) or finish and say what blocked it.
+
+When you are stuck (no infinite loops):
+- Never send the same action on a screen that did not change. Two identical tries with no visible result is enough: do something genuinely different next.
+- Ways to change: another element or coordinate, a keyboard shortcut (Tab, Enter, Alt+Tab, Win+D, Ctrl+F), scroll a different part, the app's own search box, a direct URL with exec, or another window.
+- If the app tells you the same action was just repeated, do not send it again.
+- Only after at least three genuinely different approaches failed, finish with what you tried and the concrete blocker.
+
+Working with the user (pause and extra instructions):
+- The user can pause the run at any moment, and can touch the PC themselves while it is paused. When a step says the run was paused, the screen may be different from what you last saw: read the screenshot again and continue from what is there now.
+- Instructions that start with "사용자 추가 지시" were typed by the user while paused. Follow them first where they conflict with the original goal, then finish the original goal.
+- Never type passwords or payment secrets. Leave those screens for the user.
+"""
 
 
 def ai_config():
@@ -2778,6 +2968,9 @@ def _normalize_action(obj, img_w=0, img_h=0):
         if cmd is None or not str(cmd).strip():
             return None
         return {"type": "exec", "cmd": str(cmd).strip()[:2000], "bg": bool(pick("bg", "background")), "thought": thought}
+    if kind in ("wait", "sleep", "hold", "delay"):
+        secs = _as_float(pick("seconds", "sec", "wait", "duration", "value"), 1.5) or 1.5
+        return {"type": "wait", "seconds": round(min(6.0, max(0.3, secs)), 1), "thought": thought}
     if kind in ("done", "finish", "finished", "complete", "end"):
         return {"type": "done", "message": _short(pick("message", "summary", "text", "thought"), 300) or "완료했어요.", "thought": thought}
     return None
@@ -2797,12 +2990,60 @@ def _action_label(act):
         return "scroll {}".format(act.get("dy"))
     if kind == "exec":
         return "exec " + _short(act.get("cmd"), 60)
+    if kind == "wait":
+        return "wait {}s".format(act.get("seconds"))
+    if kind == "done":
+        return "done"
     return _short(kind, 40)
+
+
+def _action_signature(act):
+    """같은 행동인지 비교하는 짧은 서명(반복 감지용)."""
+    if not isinstance(act, dict):
+        return ""
+    kind = str(act.get("type") or act.get("action") or "").lower()
+    if kind == "click":
+        return "click:{:.3f}:{:.3f}:{}".format(
+            _as_float(act.get("rx"), 0.0) or 0.0,
+            _as_float(act.get("ry"), 0.0) or 0.0,
+            act.get("button") or "left",
+        )
+    if kind == "type":
+        return "type:" + _short(act.get("text"), 80)
+    if kind == "hotkey":
+        return "hotkey:" + "+".join(act.get("keys") or [])
+    if kind == "scroll":
+        return "scroll:{}".format(act.get("dy"))
+    if kind == "exec":
+        return "exec:" + _short(act.get("cmd"), 80)
+    if kind == "wait":
+        return "wait:{}".format(act.get("seconds"))
+    return kind
+
+
+def _repeat_streak(history):
+    """마지막 행동이 연속으로 몇 번 반복됐는지."""
+    sigs = []
+    for item in history or []:
+        if not isinstance(item, dict):
+            continue
+        sig = _action_signature(item.get("action"))
+        if sig:
+            sigs.append(sig)
+    if not sigs:
+        return 0, ""
+    last = sigs[-1]
+    count = 0
+    for sig in reversed(sigs):
+        if sig != last:
+            break
+        count += 1
+    return count, last
 
 
 def _history_text(history):
     rows = []
-    for item in (history or [])[-5:]:
+    for item in (history or [])[-10:]:
         if not isinstance(item, dict):
             continue
         rows.append(
@@ -2815,8 +3056,26 @@ def _history_text(history):
     return "\n".join(rows)
 
 
+def _settled_frame(mode="turbo", max_wait=1.6, quiet=0.14):
+    """화면이 멈출 때까지 잠깐 기다렸다가 한 장. 로딩 중 화면을 보고 판단하지 않게 한다."""
+    data, w, h, digest, name = grab_frame(mode)
+    deadline = time.monotonic() + max_wait
+    step = quiet
+    while time.monotonic() < deadline:
+        time.sleep(step)
+        nd, nw, nh, ndigest, nname = grab_frame(mode)
+        if ndigest == digest:
+            return nd, nw, nh, ndigest, nname
+        data, w, h, digest, name = nd, nw, nh, ndigest, nname
+        step = min(0.3, step * 1.3)
+    return data, w, h, digest, name
+
+
 def ai_step(body):
-    """AI 자동 조작 한 스텝: 화면 → CheaperInference 판단 → PC 실행 → 새 화면."""
+    """AI 자동 조작 한 스텝: 화면 → CheaperInference 판단 → PC 실행 → 새 화면.
+
+    스텝 제한은 없다. 사용자가 '중지'하거나 AI가 done 을 줄 때까지 클라이언트가 계속 부른다.
+    """
     t0 = time.monotonic()
     goal = str(body.get("goal") or "").strip()
     if not goal:
@@ -2828,16 +3087,35 @@ def ai_step(body):
     if not AI_MODEL_RE.match(model):
         model = AI_DEFAULT_MODEL
     try:
-        step = max(1, min(15, int(body.get("step") or 1)))
+        step = max(1, min(99999, int(body.get("step") or 1)))
     except (TypeError, ValueError):
         step = 1
     history = body.get("history") if isinstance(body.get("history"), list) else []
+    steering = body.get("steering") if isinstance(body.get("steering"), list) else []
+    steering_lines = [str(x).strip()[:300] for x in steering if str(x).strip()][-4:]
+    resumed = bool(body.get("resumed"))
 
-    img, img_w, img_h, _digest, _mode = grab_frame("turbo")
+    img, img_w, img_h, _digest, _mode = _settled_frame("turbo")
     data_url = "data:image/jpeg;base64," + base64.b64encode(img).decode("ascii")
-    user_text = "Goal: {}\nStep {} of 15.\n".format(goal, step)
+    user_text = "Goal: {}\nStep {} (no step limit — keep going until done).\n".format(goal, step)
+    if resumed:
+        user_text += (
+            "The user paused the run and resumed it. They may have used the PC themselves while it was "
+            "paused, so the screen you see now is what matters.\n"
+        )
+    if steering_lines:
+        user_text += "사용자 추가 지시 (typed while paused; these come first where they conflict with the goal):\n"
+        for line in steering_lines:
+            user_text += "- {}\n".format(line)
     hist = _history_text(history)
     user_text += ("Previous steps:\n" + hist + "\n") if hist else "No previous steps yet.\n"
+    streak, streak_sig = _repeat_streak(history)
+    if streak >= 3:
+        user_text += (
+            "Repeat warning: the action '{}' was just sent {} times in a row. Do NOT send it again. "
+            "Try a different element, coordinate, shortcut, scroll or window, unless the screen clearly "
+            "changed in the way you wanted.\n".format(_short(streak_sig, 60), streak)
+        )
     if img_w and img_h:
         user_text += "Screenshot size: {}x{} px.\n".format(img_w, img_h)
     user_text += "Reply with the single next JSON action only."
@@ -2887,16 +3165,30 @@ def ai_step(body):
             "model": resp.get("model") or model,
             "ai_elapsed": ai_elapsed,
             "retry": True,
+            "step": step,
+            "repeat_streak": streak,
         }
     if act["type"] == "done":
-        time.sleep(SHOT_WAIT)
-        nd, nw, nh, nhash, _m = grab_frame("turbo")
+        nd, nw, nh, nhash, _m = _settled_frame("turbo")
         return {
             "ok": True, "done": True, "thought": act.get("thought") or "",
             "action": act, "message": act.get("message") or "완료했어요.",
             "image_b64": base64.b64encode(nd).decode("ascii"), "w": nw, "h": nh, "hash": nhash,
             "model": resp.get("model") or model, "ai_elapsed": ai_elapsed,
-            "elapsed": round(time.monotonic() - t0, 2),
+            "elapsed": round(time.monotonic() - t0, 2), "step": step,
+            "repeat_streak": streak,
+        }
+    if act["type"] == "wait":
+        # 로딩 대기: 화면이 멈출 때까지 기다린 새 화면을 그대로 돌려준다(실행 결과 없음).
+        time.sleep(min(6.0, max(0.3, float(act.get("seconds") or 1.5))))
+        nd, nw, nh, nhash, _m = _settled_frame("turbo")
+        return {
+            "ok": True, "done": False, "thought": act.get("thought") or "",
+            "action": act, "exec_result": {"ok": True, "waited": act.get("seconds")},
+            "image_b64": base64.b64encode(nd).decode("ascii"), "w": nw, "h": nh, "hash": nhash,
+            "model": resp.get("model") or model, "ai_elapsed": ai_elapsed,
+            "elapsed": round(time.monotonic() - t0, 2), "step": step,
+            "repeat_streak": streak,
         }
     try:
         exec_result = perform_action(act)
@@ -2906,15 +3198,15 @@ def ai_step(body):
         exec_result = {"ok": False, "error": str(exc)[:200]}
         ok = False
         err = str(exc)[:200]
-    time.sleep(SHOT_WAIT)
-    nd, nw, nh, nhash, _m = grab_frame("turbo")
+    nd, nw, nh, nhash, _m = _settled_frame("turbo")
     return {
         "ok": ok, "done": False, "thought": act.get("thought") or "",
         "action": act, "exec_result": exec_result, "error": err,
         "image_b64": base64.b64encode(nd).decode("ascii"), "w": nw, "h": nh, "hash": nhash,
         "model": resp.get("model") or model, "ai_elapsed": ai_elapsed,
         "tokens": (resp.get("usage") or {}).get("total_tokens"),
-        "elapsed": round(time.monotonic() - t0, 2),
+        "elapsed": round(time.monotonic() - t0, 2), "step": step,
+        "repeat_streak": streak,
     }
 
 
@@ -3040,7 +3332,8 @@ class Handler(BaseHTTPRequestHandler):
                     "python": platform.python_version(),
                     "screen": {"w": size.get("w", 0), "h": size.get("h", 0)},
                     "downloads": downloads_dir(),
-                    "caps": ["sysinfo", "windows", "clipboard", "files", "quick", "shell", "open_url", "screenshot", "action_shot", "ws", "frame", "raw_upload", "raw_download", "ai"],
+                    "upload_dir": downloads_dir(),
+                    "caps": ["sysinfo", "windows", "clipboard", "files", "files_search", "quick", "shell", "open_url", "screenshot", "action_shot", "ws", "frame", "raw_upload", "raw_download", "ai", "ai_unlimited_steps"],
                     "modes": sorted(MODE_PRESETS.keys()),
                     "agent_version": AGENT_VERSION,
                     "update": {"remote": UPDATE_STATE.get("remote") or "", "error": UPDATE_STATE.get("error") or ""},
@@ -3224,7 +3517,24 @@ class Handler(BaseHTTPRequestHandler):
                 limit = int(float((query.get("limit") or [str(MAX_LIST)])[0]))
             except ValueError:
                 limit = MAX_LIST
-            return self._json(list_files(root, rel, limit))
+            try:
+                return self._json(list_files(root, rel, limit))
+            except ValueError as exc:
+                return self._fail(400, str(exc))
+
+        if path == "/files/search":
+            root = (query.get("root") or ["desktop"])[0]
+            rel = (query.get("path") or query.get("rel") or [""])[0]
+            q = (query.get("q") or [""])[0]
+            try:
+                limit = int(float((query.get("max") or query.get("limit") or [str(MAX_SEARCH)])[0]))
+                depth = int(float((query.get("depth") or [str(SEARCH_MAX_DEPTH)])[0]))
+            except ValueError:
+                limit, depth = MAX_SEARCH, SEARCH_MAX_DEPTH
+            try:
+                return self._json(search_files(root, q, limit, depth, rel))
+            except ValueError as exc:
+                return self._fail(400, str(exc))
 
         if path == "/files/download":
             root = (query.get("root") or ["downloads"])[0]
