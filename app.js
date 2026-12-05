@@ -165,7 +165,7 @@
   }
 
   async function fetchEndpoint() {
-    var res = await fetch(NTFY + "/" + TOPIC + "/json?poll=1&since=all&t=" + Date.now(), { cache: "no-store" });
+    var res = await fetch(NTFY + "/" + TOPIC + "/json?poll=1&since=all", { cache: "no-store" });
     if (!res.ok) throw new Error("주소 저장소 응답 오류 (HTTP " + res.status + ")");
     var text = await res.text();
     var best = null;
