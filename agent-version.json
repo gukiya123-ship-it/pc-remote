@@ -1,5 +1,5 @@
 {
-  "version": "3.4.0",
+  "version": "3.4.1",
   "url": "https://gukiya123-ship-it.github.io/pc-remote/pc-agent.py",
-  "notes": "3.4: 터널 끊김 시 1~5초 자동 재연결·새 주소 즉시 게시, 공개 주소 무응답 시 cloudflared 자동 재시작, /optimize(CPU·RAM 과부하 자동 정리·켜고 끄기), /open_url 검색어 지원, /windows 좀비 창 제외, 실시간 타이핑(plain)"
+  "notes": "3.4.1: cloudflared 오류 로그의 api.trycloudflare.com 오인 차단, 429 재시도 대기(12초)"
 }

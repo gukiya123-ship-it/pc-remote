@@ -358,8 +358,11 @@ class TunnelRunner(threading.Thread):
             match = TUNNEL_URL_RE.search(clean)
             if match:
                 url = match.group(0)
+                # cloudflared 오류 로그에 찍히는 API 호스트는 실제 터널 주소가 아니다.
+                if url == "https://api.trycloudflare.com":
+                    url = ""
                 # 같은 주소가 반복 출력되면 무시한다.
-                if url != found:
+                if url and url != found:
                     found = url
                     self.on_url(url)
             low = clean.lower()
@@ -427,10 +430,11 @@ class TunnelRunner(threading.Thread):
             TUNNEL["url"] = ""
             TUNNEL["since"] = time.time()
             why = self.tail[-1] if self.tail else ""
-            log("[tunnel] cloudflared 가 끝났습니다(code={}). {}초 뒤 다시 켭니다.".format(code, backoff))
+            wait = max(backoff, 12) if ("429" in why or "Tunnelstore" in why) else backoff
+            log("[tunnel] cloudflared 가 끝났습니다(code={}). {}초 뒤 다시 켭니다.".format(code, wait))
             if why:
                 log("          마지막 출력:", why[:200])
-            if self.stop_event.wait(backoff):
+            if self.stop_event.wait(wait):
                 return
             backoff = min(5, backoff + 1)
 
@@ -2895,7 +2899,7 @@ def serve_file_raw(h, query):
 
 
 # ------------------------------------------------------------------ 자기 업데이트
-AGENT_VERSION = "3.4.0"
+AGENT_VERSION = "3.4.1"
 UPDATE_BASE = os.environ.get(
     "PC_AGENT_UPDATE_BASE", "https://gukiya123-ship-it.github.io/pc-remote"
 ).rstrip("/")

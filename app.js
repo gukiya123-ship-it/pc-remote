@@ -169,19 +169,23 @@
     if (!res.ok) throw new Error("주소 저장소 응답 오류 (HTTP " + res.status + ")");
     var text = await res.text();
     var best = null;
+    var bestUrl = "";
     text.split("\n").forEach(function (line) {
       if (!line.trim()) return;
       try {
         var m = JSON.parse(line);
-        if (m && m.event === "message" && (!best || (m.time || 0) > (best.time || 0))) best = m;
+        if (!m || m.event !== "message") return;
+        var p = JSON.parse(m.message || "{}");
+        var u = String(p.url || "").trim().replace(/\/+$/, "");
+        if (!u || u === "https://api.trycloudflare.com") return;
+        if (!best || (m.time || 0) > (best.time || 0)) {
+          best = m;
+          bestUrl = u;
+        }
       } catch (e) {}
     });
-    if (!best) throw new Error("PC가 아직 주소를 올리지 않았어요. PC 전원과 pc-agent.py 실행을 확인해 주세요.");
-    var payload = {};
-    try { payload = JSON.parse(best.message || "{}"); } catch (e) {}
-    var url = String(payload.url || "").trim().replace(/\/+$/, "");
-    if (!url) throw new Error("PC 주소가 비어 있어요(터널이 꺼졌을 수 있어요).");
-    return url;
+    if (!bestUrl) throw new Error("PC가 아직 주소를 올리지 않았어요. PC 전원과 pc-agent.py 실행을 확인해 주세요.");
+    return bestUrl;
   }
 
   // 끊긴 사이 PC 터널 주소가 바뀌었는지 주소 저장소를 다시 본다(연속 조회는 2.5초에 한 번).
