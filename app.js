@@ -1935,13 +1935,37 @@
   });
 
   $("btnType").addEventListener("click", function () { sendType(false); });
-  $("btnTypeEnter").addEventListener("click", function () { sendType(true); });
+  $("btnTypeEnter").addEventListener("click", function () { sendEnterClear(); });
+  if ($("btnQuickEnter")) $("btnQuickEnter").addEventListener("click", function () { sendEnterClear(); });
   $("typeText").addEventListener("keydown", function (e) {
     if (e.key === "Enter" && !e.isComposing) { e.preventDefault(); sendType(true); }
   });
+  function sendEnterClear() {
+    if (!S.url) { toast("먼저 PC에 연결해 주세요.", true); return; }
+    clearTimeout(typeTimer);
+    var want = $("typeText").value;
+    if (want || typeSent) {
+      if (typeLive) {
+        typeSendDiff(want, true);
+      } else {
+        sendAct({ type: "type", text: want, enter: true });
+      }
+    } else {
+      sendAct({ type: "hotkey", keys: ["Enter"] });
+    }
+    $("typeText").value = "";
+    typeSent = "";
+    haptic(8);
+    toast("Enter 보냈어요 · 새 글 입력할 수 있어요");
+    $("typeText").focus();
+  }
   function sendType(enter) {
     var want = $("typeText").value;
-    if (!want && !typeSent) { $("typeText").focus(); return; }
+    if (!want && !typeSent) {
+      if (enter) { sendEnterClear(); return; }
+      $("typeText").focus();
+      return;
+    }
     if (!S.url) { toast("먼저 PC에 연결해 주세요.", true); return; }
     clearTimeout(typeTimer);
     if (typeLive) {
@@ -1952,7 +1976,7 @@
     }
     $("typeText").value = "";
     typeSent = "";
-    toast(enter ? "입력 + Enter 보냈어요" : "입력 보냈어요");
+    toast(enter ? "Enter 보냈어요 · 새 글 입력할 수 있어요" : "입력 보냈어요 · 새 글 입력할 수 있어요");
     $("typeText").focus();
   }
   typeLiveLabel();
