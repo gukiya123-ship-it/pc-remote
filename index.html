@@ -249,8 +249,10 @@
     box-shadow:0 0 12px rgba(62,166,255,.9);pointer-events:none;opacity:0}
   .pad .pad-dot.show{opacity:1}
   .pad .pad-pos{position:absolute;left:10px;top:8px;font-family:var(--mono);font-size:10px;color:var(--muted);pointer-events:none}
-  .pad-btns{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:6px;margin-top:8px}
-  .pad-btns button{padding:11px 6px;font-size:12px}
+  .pad-clicks{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:8px}
+  .pad-clicks button{min-height:52px;font-size:14px;font-weight:800}
+  .pad-btns{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:6px;margin-top:6px}
+  .pad-btns button{padding:10px 4px;font-size:12px}
   .pad-btns button.on{background:var(--accent);border-color:var(--accent);color:var(--accent-ink)}
   .sens{display:flex;align-items:center;gap:7px;min-width:0}
   .sens input[type=range]{
@@ -428,9 +430,10 @@
     .screen-tools{gap:8px}
     .screen-wrap{min-height:220px}
     .keybar button{min-height:44px;padding:10px 13px;font-size:12.5px}
-    .pad{height:248px}
-    .pad .pad-tip{font-size:13px}
-    .pad-btns button{min-height:50px;font-size:13px}
+    .pad{height:280px}
+    .pad .pad-tip{font-size:12.5px}
+    .pad-clicks button{min-height:54px;font-size:14.5px}
+    .pad-btns button{min-height:44px;font-size:12px}
     .quick-grid button{min-height:66px;font-size:13px}
     .quick-grid button .ic{font-size:22px}
     .item{padding:11px 11px;flex-wrap:wrap}
@@ -546,14 +549,16 @@
         </div>
       </h2>
       <div class="pad" id="pad">
-        <span class="pad-tip">한 손가락 끌기 = 마우스 이동 · 톡 = 좌클릭<br>두 손가락 끌기 = 스크롤 · 두 손가락 톡 = 우클릭</span>
+        <span class="pad-tip">한 손가락 끌기 = 이동 · 톡 = 클릭 · 두 번 톡 = 더블클릭<br>길게(0.45초) = 우클릭 · 두 손가락 = 스크롤</span>
         <span class="pad-pos" id="padPos"></span>
         <span class="pad-dot" id="padDot"></span>
       </div>
-      <div class="pad-btns">
+      <div class="pad-clicks">
         <button id="btnPadLeft">좌클릭</button>
-        <button id="btnPadDouble">더블</button>
         <button id="btnPadRight">우클릭</button>
+      </div>
+      <div class="pad-btns">
+        <button id="btnPadDouble">더블클릭</button>
         <button id="btnPadDrag">드래그 고정</button>
         <button id="btnPadWheelUp">휠 ↑</button>
         <button id="btnPadWheelDown">휠 ↓</button>
@@ -939,7 +944,7 @@
 
       <div class="card">
         <h2>ℹ️ 정보</h2>
-        <div class="kv"><span>앱</span><b>PC 원격제어 3.5.3</b></div>
+        <div class="kv"><span>앱</span><b>PC 원격제어 3.5.4</b></div>
         <div class="kv"><span>연결 방식</span><b>WebSocket 직통</b></div>
         <div class="kv"><span>주소</span><b id="infoUrl" style="max-width:60%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">–</b></div>
       </div>
@@ -948,6 +953,6 @@
 </main>
 
 <div class="toast" id="toast"></div>
-<script src="./app.js?v=3.5.3"></script>
+<script src="./app.js?v=3.5.4"></script>
 </body>
 </html>

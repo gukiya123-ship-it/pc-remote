@@ -993,7 +993,8 @@
   var pad = $("pad"), padDot = $("padDot"), padPos = $("padPos");
   var PAD = {
     on: false, id: null, pointers: new Map(), lastX: 0, lastY: 0, accX: 0, accY: 0,
-    moved: 0, t0: 0, timer: 0, sending: false, lock: false,
+    moved: 0, t0: 0, timer: 0, raf: 0, sending: false, lock: false, longTimer: 0, longFired: false,
+    lastTapAt: 0, tapTimer: 0,
     scroll: false, scrAcc: 0, scrTimer: 0, twoY: 0, twoMoved: 0, twoT0: 0
   };
 
@@ -1001,8 +1002,13 @@
   function padGain() { return clamp(Number(S.padSens) || 2.2, 1, 4); }
 
   function schedulePadFlush() {
+    if (S.wsReady && S.ws && S.ws.readyState === 1) {
+      if (PAD.raf) return;
+      PAD.raf = requestAnimationFrame(function () { PAD.raf = 0; flushPad(); });
+      return;
+    }
     if (PAD.timer) return;
-    PAD.timer = setTimeout(function () { PAD.timer = 0; flushPad(); }, 30);
+    PAD.timer = setTimeout(function () { PAD.timer = 0; flushPad(); }, 18);
   }
 
   function sendMove(dx, dy) {
@@ -1066,8 +1072,18 @@
       PAD.lastX = ev.clientX; PAD.lastY = ev.clientY;
       PAD.accX = 0; PAD.accY = 0; PAD.moved = 0; PAD.t0 = Date.now();
       PAD.scroll = false;
+      PAD.longFired = false;
+      clearTimeout(PAD.longTimer);
+      PAD.longTimer = setTimeout(function () {
+        if (PAD.on && !PAD.scroll && PAD.moved < 10 && !PAD.lock) {
+          PAD.longFired = true;
+          sendMouse("right", "click");
+          haptic(16);
+        }
+      }, 450);
       padDotAt(ev);
     } else if (PAD.pointers.size === 2) {
+      clearTimeout(PAD.longTimer);
       PAD.scroll = true;
       PAD.scrAcc = 0;
       PAD.twoY = twoAvgY();
@@ -1087,9 +1103,9 @@
       var d = y - PAD.twoY;
       PAD.twoY = y;
       PAD.twoMoved += Math.abs(d);
-      PAD.scrAcc += d * 12;
+      PAD.scrAcc += d * 6;
       if (!PAD.scrTimer) {
-        PAD.scrTimer = setTimeout(function () { PAD.scrTimer = 0; flushScroll(); }, 30);
+        PAD.scrTimer = setTimeout(function () { PAD.scrTimer = 0; flushScroll(); }, 20);
       }
       padDotAt(ev);
       return;
@@ -1100,9 +1116,10 @@
     var dy = ev.clientY - PAD.lastY;
     PAD.lastX = ev.clientX; PAD.lastY = ev.clientY;
     PAD.moved += Math.abs(dx) + Math.abs(dy);
-    // 감도(1.0~4.0) × 속도 가속(빠르게 끌수록 더 크게)
+    if (PAD.moved >= 10) clearTimeout(PAD.longTimer);
+    // 미세 이동은 정밀하게(0.75x), 빠른 스와이프는 시원하게(최대 2.4x)
     var speed = Math.sqrt(dx * dx + dy * dy);
-    var accel = 1 + Math.min(1.6, speed / 16);
+    var accel = speed < 2.5 ? 0.75 : (1 + Math.min(1.4, (speed - 2.5) / 14));
     var g = padGain() * accel;
     PAD.accX = clamp(PAD.accX + dx * g, -2000, 2000);
     PAD.accY = clamp(PAD.accY + dy * g, -2000, 2000);
@@ -1111,6 +1128,7 @@
   });
 
   function padRelease(ev) {
+    clearTimeout(PAD.longTimer);
     if (ev && ev.pointerId != null) PAD.pointers.delete(ev.pointerId);
     if (ev && ev.pointerType !== "mouse") { try { ev.preventDefault(); } catch (e) {} }
 
@@ -1131,6 +1149,7 @@
     pad.classList.remove("on");
     padDot.classList.remove("show");
     clearTimeout(PAD.timer); PAD.timer = 0;
+    if (PAD.raf) { cancelAnimationFrame(PAD.raf); PAD.raf = 0; }
 
     if (PAD.scroll) {
       flushScroll();
@@ -1141,8 +1160,23 @@
       PAD.scroll = false;
     } else {
       if (Math.abs(PAD.accX) >= 1 || Math.abs(PAD.accY) >= 1) flushPad();
-      var tap = PAD.moved < 10 && (Date.now() - PAD.t0) < 500 && !PAD.lock;
-      if (tap) { sendMouse("left", "click"); haptic(); }
+      var tap = !PAD.longFired && PAD.moved < 10 && (Date.now() - PAD.t0) < 420 && !PAD.lock;
+      if (tap) {
+        var now = Date.now();
+        if (now - PAD.lastTapAt < 280) {
+          clearTimeout(PAD.tapTimer);
+          PAD.lastTapAt = 0;
+          sendMouse("left", "double");
+          haptic(12);
+        } else {
+          PAD.lastTapAt = now;
+          clearTimeout(PAD.tapTimer);
+          PAD.tapTimer = setTimeout(function () {
+            sendMouse("left", "click");
+            haptic(8);
+          }, 180);
+        }
+      }
     }
     PAD.on = false; PAD.id = null;
   }
