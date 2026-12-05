@@ -31,7 +31,7 @@
     url: store.get("url", ""),
     token: store.get("token", "") || DEFAULT_TOKEN,
     mode: store.get("mode", "turbo"),
-    fps: Number(store.get("fps", "1.7")),
+    fps: ($("screenStage") && $("screenStage").classList.contains("hide")) ? 0 : Number(store.get("fps", "1.7")),
     tap: store.get("tap", "left"),
     padSens: Math.min(4, Math.max(1, Number(store.get("sens", "2.2")) || 2.2)),
     model: store.get("model", "muse-ember"),

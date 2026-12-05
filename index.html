@@ -467,8 +467,8 @@
 <main class="layout">
   <!-- ================= 화면 ================= -->
   <section class="pane active" id="pane-screen">
-    <!-- ① 화면 -->
-    <div class="screen-stage" id="screenStage">
+    <!-- ① 화면 (사용자 요청으로 숨김) -->
+    <div class="screen-stage hide" id="screenStage">
       <div class="card" style="padding:10px">
         <h2>🖥️ 실시간 화면 <span class="sub">터치·드래그 조작</span></h2>
         <div class="screen-tools">
@@ -561,16 +561,13 @@
     <!-- ③ 글자입력 -->
     <div class="card">
       <h2>⌨️ 글자 입력 <span class="sub" id="typeHint">실시간 입력 켜짐</span></h2>
-      <div class="row tight">
-        <input type="text" id="typeText" placeholder="PC에 입력할 내용 (한글 OK)" autocomplete="off" style="flex:1 1 160px;min-width:0">
-        <button class="primary" id="btnQuickEnter" title="PC에 Enter 보내고 입력 칸 비우기" aria-label="Enter">↵</button>
-        <button class="mic-btn" id="btnVoiceType" title="음성 입력" aria-label="음성 입력">🎤 음성</button>
-      </div>
+      <textarea id="typeText" rows="5" placeholder="PC에 입력할 내용 (한글 OK · 여러 줄 한눈에 보기)" autocomplete="off" style="min-height:130px;font-size:15.5px;line-height:1.5;resize:vertical"></textarea>
       <div class="statusline" id="voiceStatus" style="display:none"></div>
       <div class="row" style="margin-top:8px">
         <button class="primary" id="btnType">입력</button>
-        <button id="btnTypeEnter">Enter</button>
-        <select id="voiceLang" aria-label="음성 언어" style="width:auto;min-width:92px">
+        <button class="primary" id="btnTypeEnter">↵ Enter</button>
+        <button class="mic-btn" id="btnVoiceType" title="음성 입력" aria-label="음성 입력">🎤 음성</button>
+        <select id="voiceLang" aria-label="음성 언어" style="width:auto;min-width:88px">
           <option value="ko-KR">한국어</option>
           <option value="en-US">English</option>
           <option value="ja-JP">日本語</option>
@@ -940,7 +937,7 @@
 
       <div class="card">
         <h2>ℹ️ 정보</h2>
-        <div class="kv"><span>앱</span><b>PC 원격제어 3.5.1</b></div>
+        <div class="kv"><span>앱</span><b>PC 원격제어 3.5.2</b></div>
         <div class="kv"><span>연결 방식</span><b>WebSocket 직통</b></div>
         <div class="kv"><span>주소</span><b id="infoUrl" style="max-width:60%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">–</b></div>
       </div>
@@ -949,6 +946,6 @@
 </main>
 
 <div class="toast" id="toast"></div>
-<script src="./app.js?v=3.5.1"></script>
+<script src="./app.js?v=3.5.2"></script>
 </body>
 </html>
