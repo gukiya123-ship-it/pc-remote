@@ -433,7 +433,9 @@
     .pad-btns button{min-height:50px;font-size:13px}
     .quick-grid button{min-height:66px;font-size:13px}
     .quick-grid button .ic{font-size:22px}
-    .item{padding:11px 11px}
+    .item{padding:11px 11px;flex-wrap:wrap}
+    .item .main{flex:1 1 100%;margin-bottom:6px}
+    .item .act{width:100%;justify-content:flex-end;flex-wrap:wrap}
     .item .t{font-size:14px}
     .item .s{font-size:11.5px}
     .sc{min-height:66px;font-size:13px}
@@ -937,7 +939,7 @@
 
       <div class="card">
         <h2>ℹ️ 정보</h2>
-        <div class="kv"><span>앱</span><b>PC 원격제어 3.5.2</b></div>
+        <div class="kv"><span>앱</span><b>PC 원격제어 3.5.3</b></div>
         <div class="kv"><span>연결 방식</span><b>WebSocket 직통</b></div>
         <div class="kv"><span>주소</span><b id="infoUrl" style="max-width:60%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">–</b></div>
       </div>
@@ -946,6 +948,6 @@
 </main>
 
 <div class="toast" id="toast"></div>
-<script src="./app.js?v=3.5.2"></script>
+<script src="./app.js?v=3.5.3"></script>
 </body>
 </html>

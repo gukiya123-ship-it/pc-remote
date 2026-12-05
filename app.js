@@ -645,6 +645,8 @@
         var el = $("pane-" + name);
         if (el) el.scrollIntoView({ behavior: "smooth", block: "start" });
       }
+    } else {
+      window.scrollTo(0, 0);
     }
     if (name === "windows") loadWindows();
     if (name === "settings") loadSysinfo();
@@ -1450,9 +1452,26 @@
     return true;
   }
 
+  async function winAction(id, action, okMsg) {
+    try {
+      await api("/window_action", { method: "POST", body: { id: id, action: action }, timeout: 6000 });
+      if (okMsg) toast(okMsg);
+      setTimeout(loadWindows, 250);
+    } catch (e) {
+      toast(errText(e.message) || "창 조작에 실패했어요.", true);
+    }
+  }
+
   async function loadWindows() {
-    if (!S.url) return;
     var box = $("winList");
+    if (!S.url) {
+      box.innerHTML = "";
+      box.appendChild(el("div", "empty", "PC에 연결하는 중이에요. 잠시 후 새로고침을 눌러 주세요."));
+      if (!S.connecting) {
+        refreshEndpoint().then(function () { connect(); });
+      }
+      return;
+    }
     try {
       var d = await api("/windows", { timeout: 8000 });
       var list = (d.windows || []).filter(function (w) { return !winClosedRecently(w.id); });
@@ -1474,13 +1493,11 @@
         var acts = el("div", "act");
         var go = el("button", "small primary", "전환");
         go.addEventListener("click", function () {
-          sendAct({ type: "window_action", id: w.id, action: "focus" });
-          setTimeout(loadWindows, 350);
+          winAction(w.id, "focus", "창을 앞으로 가져왔어요");
         });
         var min = el("button", "small", "최소화");
         min.addEventListener("click", function () {
-          sendAct({ type: "window_action", id: w.id, action: "minimize" });
-          setTimeout(loadWindows, 350);
+          winAction(w.id, "minimize", "창을 최소화했어요");
         });
         var close = el("button", "small danger", "닫기");
         close.addEventListener("click", function () {
@@ -1488,15 +1505,13 @@
           close.disabled = true;
           close.textContent = "닫는 중…";
           markWinClosed(w.id);
-          sendAct({ type: "window_action", id: w.id, action: "close" });
+          winAction(w.id, "close", "창을 닫았어요");
           row.classList.add("gone");
           setTimeout(function () {
             if (row.parentNode) row.parentNode.removeChild(row);
             var left = $("winList").querySelectorAll(".item").length;
             setText("winCount", left + "개");
           }, 120);
-          toast("창을 닫았어요");
-          setTimeout(loadWindows, 350);
         });
         acts.appendChild(tag);
         acts.appendChild(go);
