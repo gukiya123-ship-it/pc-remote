@@ -1957,6 +1957,143 @@
   }
   typeLiveLabel();
 
+  /* ------------------------------------------------------------ 음성 입력 */
+  var SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
+  var activeVoice = null;
+  if ($("voiceLang")) {
+    $("voiceLang").value = store.get("voicelang", "ko-KR");
+    $("voiceLang").addEventListener("change", function () {
+      store.set("voicelang", $("voiceLang").value);
+    });
+  }
+  if ($("voiceAutoEnter")) {
+    $("voiceAutoEnter").checked = store.get("voiceenter", "0") === "1";
+    $("voiceAutoEnter").addEventListener("change", function () {
+      store.set("voiceenter", $("voiceAutoEnter").checked ? "1" : "0");
+    });
+  }
+
+  function stopActiveVoice() {
+    if (activeVoice) {
+      try { activeVoice.stop(); } catch (e) {}
+      activeVoice = null;
+    }
+  }
+
+  function bindVoiceButton(btnId, opts) {
+    var btn = $(btnId);
+    if (!btn) return;
+    var rec = null;
+    var running = false;
+
+    function finish() {
+      running = false;
+      btn.classList.remove("rec");
+      btn.textContent = "🎤 음성";
+      if (activeVoice && activeVoice.rec === rec) activeVoice = null;
+      if (opts.onEnd) opts.onEnd();
+    }
+
+    btn.addEventListener("click", function () {
+      if (!SpeechRec) {
+        toast("이 브라우저는 음성 인식을 지원하지 않아요. 크롬 또는 삼성 인터넷에서 열어 주세요.", true);
+        return;
+      }
+      if (running) {
+        try { rec.stop(); } catch (e) {}
+        finish();
+        return;
+      }
+      stopActiveVoice();
+      rec = new SpeechRec();
+      rec.lang = ($("voiceLang") && $("voiceLang").value) || "ko-KR";
+      rec.continuous = !!opts.continuous;
+      rec.interimResults = true;
+      running = true;
+      activeVoice = { rec: rec, stop: function () { try { rec.stop(); } catch (e) {} finish(); } };
+      btn.classList.add("rec");
+      btn.textContent = "⏹ 중지";
+      haptic(10);
+      if (opts.onStart) opts.onStart();
+
+      rec.onresult = function (e) {
+        var interim = "";
+        var finals = [];
+        for (var i = e.resultIndex; i < e.results.length; i++) {
+          var tr = (e.results[i][0] && e.results[i][0].transcript) || "";
+          if (e.results[i].isFinal) finals.push(tr.trim());
+          else interim += tr;
+        }
+        if (opts.onInterim) opts.onInterim(interim.trim());
+        if (finals.length && opts.onFinal) opts.onFinal(finals.join(" ").trim());
+      };
+      rec.onerror = function (e) {
+        var msg = e && e.error;
+        if (msg === "not-allowed" || msg === "service-not-allowed") {
+          toast("마이크 권한을 허용해 주세요.", true);
+        } else if (msg && msg !== "no-speech" && msg !== "aborted") {
+          toast("음성 인식 오류: " + msg, true);
+        }
+        finish();
+      };
+      rec.onend = function () {
+        if (running && opts.continuous) {
+          try { rec.start(); return; } catch (e) {}
+        }
+        finish();
+      };
+      try {
+        rec.start();
+      } catch (e) {
+        toast("마이크를 시작하지 못했어요: " + e.message, true);
+        finish();
+      }
+    });
+  }
+
+  bindVoiceButton("btnVoiceType", {
+    continuous: true,
+    onStart: function () {
+      var st = $("voiceStatus");
+      if (st) { st.style.display = "block"; st.className = "statusline ok"; st.textContent = "🎙️ 듣고 있어요… 말씀하시면 바로 입력돼요."; }
+    },
+    onInterim: function (txt) {
+      var st = $("voiceStatus");
+      if (st) { st.style.display = "block"; st.textContent = txt ? "🎙️ " + txt : "🎙️ 듣고 있어요…"; }
+    },
+    onFinal: function (txt) {
+      if (!txt) return;
+      var autoEnter = $("voiceAutoEnter") && $("voiceAutoEnter").checked;
+      var cur = $("typeText").value;
+      $("typeText").value = cur ? (cur + " " + txt) : txt;
+      if (autoEnter && S.url && S.online) {
+        sendType(true);
+      } else if (typeLive && S.url && S.online) {
+        typeLiveApply();
+      }
+      var st = $("voiceStatus");
+      if (st) { st.style.display = "block"; st.textContent = "✅ 입력됨: " + txt; }
+    },
+    onEnd: function () {
+      var st = $("voiceStatus");
+      if (st) st.style.display = "none";
+    }
+  });
+
+  bindVoiceButton("btnVoiceAi", {
+    continuous: false,
+    onStart: function () { toast("🎙️ AI에게 시킬 내용을 말씀하세요"); },
+    onInterim: function (txt) { if (txt) $("aiGoal").value = txt; },
+    onFinal: function (txt) { if (txt) { $("aiGoal").value = txt; toast("음성 지시가 들어갔어요"); } }
+  });
+
+  bindVoiceButton("btnVoiceAside", {
+    continuous: false,
+    onStart: function () { toast("🎙️ 어사이드에게 시킬 내용을 말씀하세요"); },
+    onInterim: function (txt) { if (txt) $("asidePrompt").value = txt; },
+    onFinal: function (txt) { if (txt) { $("asidePrompt").value = txt; toast("음성 지시가 들어갔어요"); } }
+  });
+
   $("btnClipGet").addEventListener("click", async function () {
     try {
       var d = await api("/clipboard", { timeout: 8000 });
