@@ -391,7 +391,8 @@
       }
       if (m.ok === false && m.error) toast(m.error, true);
       var r = m.result || {};
-      if (typeof r.x === "number" && S.screenW) {
+      // 손가락이 패드 위에 있는 동안은 늦게 온 서버 좌표로 커서 표시가 되돌아가지 않게 함
+      if (typeof r.x === "number" && S.screenW && !PAD.on) {
         S.curX = r.x; S.curY = r.y;
         setGhost(r.x / Math.max(1, S.screenW - 1), r.y / Math.max(1, S.screenH - 1));
       }
@@ -995,8 +996,12 @@
     on: false, id: null, pointers: new Map(), lastX: 0, lastY: 0, accX: 0, accY: 0,
     moved: 0, t0: 0, timer: 0, raf: 0, sending: false, lock: false, longTimer: 0, longFired: false,
     lastTapAt: 0, tapTimer: 0,
-    scroll: false, scrAcc: 0, scrTimer: 0, twoY: 0, twoMoved: 0, twoT0: 0
+    scroll: false, scrAcc: 0, scrTimer: 0, twoY: 0, twoMoved: 0, twoT0: 0,
+    lastT: 0, vel: -1
   };
+
+  // 속도(px/ms) → 가속 배율. 천천히는 0.72x 로 정밀하게, 빠르게는 최대 2.4x 로 시원하게 (끊김 없는 연속 곡선)
+  function padAccel(v) { return 0.72 + 1.68 * (1 - Math.exp(-(v * v) / 1.2)); }
 
   function clamp(v, a, b) { return Math.max(a, Math.min(b, v)); }
   function padGain() { return clamp(Number(S.padSens) || 2.2, 1, 4); }
@@ -1071,6 +1076,7 @@
       PAD.on = true; PAD.id = ev.pointerId;
       PAD.lastX = ev.clientX; PAD.lastY = ev.clientY;
       PAD.accX = 0; PAD.accY = 0; PAD.moved = 0; PAD.t0 = Date.now();
+      PAD.lastT = ev.timeStamp; PAD.vel = -1;
       PAD.scroll = false;
       PAD.longFired = false;
       clearTimeout(PAD.longTimer);
@@ -1112,17 +1118,26 @@
     }
 
     if (!PAD.on || ev.pointerId !== PAD.id) return;
-    var dx = ev.clientX - PAD.lastX;
-    var dy = ev.clientY - PAD.lastY;
-    PAD.lastX = ev.clientX; PAD.lastY = ev.clientY;
-    PAD.moved += Math.abs(dx) + Math.abs(dy);
-    if (PAD.moved >= 10) clearTimeout(PAD.longTimer);
-    // 미세 이동은 정밀하게(0.75x), 빠른 스와이프는 시원하게(최대 2.4x)
-    var speed = Math.sqrt(dx * dx + dy * dy);
-    var accel = speed < 2.5 ? 0.75 : (1 + Math.min(1.4, (speed - 2.5) / 14));
-    var g = padGain() * accel;
-    PAD.accX = clamp(PAD.accX + dx * g, -2000, 2000);
-    PAD.accY = clamp(PAD.accY + dy * g, -2000, 2000);
+    // 브라우저가 한 프레임에 묶어 버린 중간 터치 좌표까지 모두 반영 (고주사율 폰에서 끊김 방지)
+    var evs = (typeof ev.getCoalescedEvents === "function") ? ev.getCoalescedEvents() : null;
+    if (!evs || !evs.length) evs = [ev];
+    for (var ei = 0; ei < evs.length; ei++) {
+      var e = evs[ei];
+      var dx = e.clientX - PAD.lastX;
+      var dy = e.clientY - PAD.lastY;
+      PAD.lastX = e.clientX; PAD.lastY = e.clientY;
+      if (!dx && !dy) continue;
+      PAD.moved += Math.abs(dx) + Math.abs(dy);
+      if (PAD.moved >= 10) clearTimeout(PAD.longTimer);
+      // 시간차(dt)를 반영한 속도 → 주사율(60/120Hz)이 달라도 같은 감도
+      var dt = clamp((e.timeStamp || ev.timeStamp) - PAD.lastT, 1, 50);
+      PAD.lastT = e.timeStamp || ev.timeStamp;
+      var v = Math.sqrt(dx * dx + dy * dy) / dt;
+      PAD.vel = PAD.vel < 0 ? v : PAD.vel * 0.55 + v * 0.45;
+      var g = padGain() * padAccel(PAD.vel);
+      PAD.accX = clamp(PAD.accX + dx * g, -2000, 2000);
+      PAD.accY = clamp(PAD.accY + dy * g, -2000, 2000);
+    }
     schedulePadFlush();
     padDotAt(ev);
   });
@@ -1183,12 +1198,10 @@
   pad.addEventListener("pointerup", padRelease);
   pad.addEventListener("pointercancel", padRelease);
   pad.addEventListener("contextmenu", function (ev) { ev.preventDefault(); });
-  // 모바일 브라우저가 패드 터치를 스크롤/새로고침으로 가로채지 않게
-  ["touchstart", "touchmove", "touchend"].forEach(function (name) {
-    pad.addEventListener(name, function (ev) {
-      if (ev.touches && ev.touches.length >= 1) ev.preventDefault();
-    }, { passive: false });
-  });
+  // CSS touch-action:none 이 이미 제스처를 막으므로 touchmove 한 곳만 남겨 포인터 추적과 충돌하지 않게 함
+  pad.addEventListener("touchmove", function (ev) {
+    if (ev.cancelable) ev.preventDefault();
+  }, { passive: false });
 
   function padBtn(button, action) {
     sendAct({ type: "mouse_btn", button: button, action: action });

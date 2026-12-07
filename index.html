@@ -449,6 +449,54 @@
   @media (min-width: 761px){
     .pad{height:200px}
   }
+
+  /* ---------- 2026-12 UI 정돈: 미니멀 표면 · 글래스 헤더 · 트랙패드 ---------- */
+  :root{ --shadow:0 1px 2px rgba(0,0,0,.18), 0 8px 24px -12px rgba(0,0,0,.45); --ctl-h:44px; }
+  @media (prefers-color-scheme: light){ :root{ --shadow:0 1px 2px rgba(20,40,70,.06), 0 8px 24px -14px rgba(20,40,70,.22); } }
+  header.top{
+    background:color-mix(in srgb, var(--bg) 72%, transparent);
+    backdrop-filter:saturate(1.8) blur(20px); -webkit-backdrop-filter:saturate(1.8) blur(20px);
+    border-bottom:1px solid color-mix(in srgb, var(--line) 55%, transparent);
+  }
+  .card{ border-color:color-mix(in srgb, var(--line) 70%, transparent); box-shadow:var(--shadow); }
+  .card h2{ letter-spacing:.3px; margin-bottom:12px; }
+  button{ min-height:38px; transition:background .12s, border-color .12s, transform .08s; }
+  button:active{ transform:scale(.975); }
+  .keybar button, .pad-btns button, .pad-clicks button{ min-height:var(--ctl-h); }
+  .pad-block{ border-top:0; padding-top:12px; }
+  .kv{ border-bottom:1px solid color-mix(in srgb, var(--line) 60%, transparent); }
+
+  /* 트랙패드: 미세 도트 · 부드러운 표면 · 터치 글로우 */
+  .pad{
+    height:200px; border-radius:18px; border:1px solid color-mix(in srgb, var(--line2) 80%, transparent);
+    background:
+      radial-gradient(color-mix(in srgb, var(--ink) 11%, transparent) 1px, transparent 1.3px) 0 0/16px 16px,
+      linear-gradient(180deg, color-mix(in srgb, var(--card2) 88%, var(--ink) 4%), var(--card2));
+    box-shadow:inset 0 1px 0 color-mix(in srgb, var(--ink) 8%, transparent), inset 0 -18px 32px -24px rgba(0,0,0,.45);
+    transition:border-color .15s, box-shadow .15s;
+  }
+  .pad.on{
+    border-color:color-mix(in srgb, var(--accent) 70%, var(--line2));
+    background:
+      radial-gradient(color-mix(in srgb, var(--accent) 24%, transparent) 1px, transparent 1.3px) 0 0/16px 16px,
+      linear-gradient(180deg, color-mix(in srgb, var(--accent) 9%, var(--card2)), var(--card2));
+    box-shadow:inset 0 0 0 1px color-mix(in srgb, var(--accent) 25%, transparent), inset 0 -18px 32px -24px rgba(0,0,0,.45);
+  }
+  .pad.locked{ border-style:solid; border-color:#ff9138; box-shadow:inset 0 0 0 1px rgba(255,145,56,.3); }
+  .pad .pad-tip{ opacity:.7; }
+  .pad .pad-dot{
+    width:44px; height:44px; margin:-22px 0 0 -22px; border:0;
+    background:radial-gradient(circle, color-mix(in srgb, var(--accent) 55%, #fff 10%) 0 18%, color-mix(in srgb, var(--accent) 28%, transparent) 36%, transparent 70%);
+    box-shadow:none; transition:opacity .12s;
+  }
+  /* 좌/우 클릭: 맥북처럼 하나로 이어진 바 */
+  .pad-clicks{ gap:0; margin-top:10px; border:1px solid var(--line2); border-radius:14px; overflow:hidden; background:var(--card2); }
+  .pad-clicks button{ border:0; border-radius:0; background:transparent; min-height:54px; font-size:14px; }
+  .pad-clicks button + button{ border-left:1px solid var(--line2); }
+  .pad-clicks button:active{ background:color-mix(in srgb, var(--accent) 18%, var(--card2)); transform:none; }
+  .pad-btns{ gap:8px; margin-top:8px; }
+  .pad-btns button{ border-radius:12px; padding:8px 4px; }
+  .sens input[type=range]{ width:96px; }
 </style>
 </head>
 <body data-tab="screen">
@@ -966,7 +1014,7 @@
 
       <div class="card">
         <h2>ℹ️ 정보</h2>
-        <div class="kv"><span>앱</span><b>PC 원격제어 3.5.10</b></div>
+        <div class="kv"><span>앱</span><b>PC 원격제어 3.5.11</b></div>
         <div class="kv"><span>연결 방식</span><b>WebSocket 직통</b></div>
         <div class="kv"><span>주소</span><b id="infoUrl" style="max-width:60%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">–</b></div>
       </div>
@@ -975,6 +1023,6 @@
 </main>
 
 <div class="toast" id="toast"></div>
-<script src="./app.js?v=3.5.10"></script>
+<script src="./app.js?v=3.5.11"></script>
 </body>
 </html>

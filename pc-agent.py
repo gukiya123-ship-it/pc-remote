@@ -738,6 +738,45 @@ def _pyautogui():
     return pyautogui
 
 
+_SIZE_CACHE = {"t": 0.0, "v": None}
+
+
+def _screen_cached():
+    """screen_size() 는 매번 화면 캡처 도구를 열어 느리므로 5초간 기억해 둔다(마우스 이동 전용)."""
+    now = time.monotonic()
+    if _SIZE_CACHE["v"] is None or now - _SIZE_CACHE["t"] > 5.0:
+        _SIZE_CACHE["v"] = dict(screen_size())
+        _SIZE_CACHE["t"] = now
+    return _SIZE_CACHE["v"]
+
+
+def _fast_cursor():
+    """Windows 에서 커서 위치를 ctypes 로 바로 읽는다(pyautogui 우회). 실패하면 None."""
+    if os.name != "nt":
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        pt = wintypes.POINT()
+        if ctypes.windll.user32.GetCursorPos(ctypes.byref(pt)):
+            return int(pt.x), int(pt.y)
+    except Exception:
+        pass
+    return None
+
+
+def _fast_set_cursor(x, y):
+    if os.name != "nt":
+        return False
+    try:
+        import ctypes
+
+        return bool(ctypes.windll.user32.SetCursorPos(int(x), int(y)))
+    except Exception:
+        return False
+
+
 def _point(rx, ry):
     size = screen_size()
     w = size.get("w") or 1
@@ -786,31 +825,38 @@ def do_move(dx=None, dy=None, rx=None, ry=None):
             "ok": True, "dry_run": True, "mode": "abs" if rx is not None else "rel",
             "x": 0, "y": 0, "screen": {"w": size.get("w") or 0, "h": size.get("h") or 0},
         }
-    pyautogui = _pyautogui()
-    size = screen_size()
+    size = _screen_cached()
     w = size.get("w") or 1
     h = size.get("h") or 1
-    try:
-        pos = pyautogui.position()
-        cur_x, cur_y = int(pos[0]), int(pos[1])
-    except Exception:
-        cur_x, cur_y = w // 2, h // 2
+    fast = _fast_cursor()
+    if fast is not None:
+        cur_x, cur_y = fast
+    else:
+        try:
+            pos = _pyautogui().position()
+            cur_x, cur_y = int(pos[0]), int(pos[1])
+        except Exception:
+            cur_x, cur_y = w // 2, h // 2
 
     if rx is not None and ry is not None:
-        x, y = _point(rx, ry)
+        x = int(max(0.0, min(1.0, float(rx))) * (w - 1))
+        y = int(max(0.0, min(1.0, float(ry))) * (h - 1))
         mode = "abs"
-        pyautogui.moveTo(x, y, duration=0)
     else:
         step_x = max(-6000.0, min(6000.0, float(dx or 0)))
         step_y = max(-6000.0, min(6000.0, float(dy or 0)))
-        pyautogui.moveRel(step_x, step_y, duration=0)
+        x = max(0, min(w - 1, cur_x + int(round(step_x))))
+        y = max(0, min(h - 1, cur_y + int(round(step_y))))
         mode = "rel"
+    # Windows 는 SetCursorPos 로 바로(20ms 강제 대기 없음), 그 밖의 OS 는 pyautogui 로
+    if not _fast_set_cursor(x, y):
+        pyautogui = _pyautogui()
+        old_pause = pyautogui.PAUSE
+        pyautogui.PAUSE = 0
         try:
-            pos = pyautogui.position()
-            x, y = int(pos[0]), int(pos[1])
-        except Exception:
-            x = max(0, min(w - 1, cur_x + int(round(step_x))))
-            y = max(0, min(h - 1, cur_y + int(round(step_y))))
+            pyautogui.moveTo(x, y, duration=0)
+        finally:
+            pyautogui.PAUSE = old_pause
     return {
         "ok": True,
         "mode": mode,
@@ -2720,7 +2766,10 @@ def serve_websocket(h):
                         "ms": int((time.monotonic() - t0) * 1000),
                     }
                 send(json.dumps(out, ensure_ascii=False))
-                state["dirty"].set()
+                # 마우스 이동마다 화면 캡처를 다시 하면 입력이 밀리므로, 이동은 기존 프레임 주기에 맡긴다
+                _act_type = str(msg.get("type") or "").strip().lower()
+                if not (_act_type == "move" or (_act_type == "drag" and str(msg.get("state") or "").lower() == "move")):
+                    state["dirty"].set()
             elif kind == "cfg":
                 mode = str(msg.get("mode") or "").strip().lower()
                 if mode:
@@ -2917,7 +2966,7 @@ def serve_file_raw(h, query):
 
 
 # ------------------------------------------------------------------ 자기 업데이트
-AGENT_VERSION = "3.4.3"
+AGENT_VERSION = "3.4.4"
 UPDATE_BASE = os.environ.get(
     "PC_AGENT_UPDATE_BASE", "https://gukiya123-ship-it.github.io/pc-remote"
 ).rstrip("/")
