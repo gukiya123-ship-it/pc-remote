@@ -249,9 +249,20 @@ def publish_endpoint(url, state="ok", note=""):
 
 
 def heartbeat_loop(stop_event):
-    while not stop_event.wait(SYNC_HEARTBEAT):
-        if TUNNEL.get("url"):
-            publish_endpoint(TUNNEL["url"], state=TUNNEL.get("state", "ok"))
+    last_wall = time.time()
+    last_sent = 0.0
+    while not stop_event.wait(15):
+        now = time.time()
+        woke_from_sleep = (now - last_wall) > 60
+        last_wall = now
+        url = TUNNEL.get("url")
+        if not url:
+            continue
+        need_retry = not SYNC.get("ok")
+        due_periodic = (now - last_sent) >= min(SYNC_HEARTBEAT, 600)
+        if woke_from_sleep or need_retry or due_periodic:
+            if publish_endpoint(url, state=TUNNEL.get("state", "ok")):
+                last_sent = now
 
 
 # ------------------------------------------------------------------ 터널
@@ -305,7 +316,11 @@ class TunnelRunner(threading.Thread):
 
         def loop():
             fails = 0
+            last_wall = time.time()
             while not self.stop_event.wait(25):
+                now = time.time()
+                woke_from_sleep = (now - last_wall) > 60
+                last_wall = now
                 if self.proc is None:
                     fails = 0
                     continue
@@ -322,12 +337,15 @@ class TunnelRunner(threading.Thread):
                 if ok:
                     fails = 0
                     TUNNEL["last_error"] = ""
+                    if woke_from_sleep:
+                        log("[tunnel] 절전 복귀를 감지해 주소를 다시 동기화합니다.")
+                        publish_endpoint(url, state=TUNNEL.get("state", "ok"))
                     continue
                 fails += 1
                 TUNNEL["last_error"] = "공개 주소 응답 없음(연속 {}회)".format(fails)
-                if fails >= 2:
-                    # 끊긴 터널은 살려 두지 않는다. 프로세스를 끝내면 run() 이 바로 다시 띄운다.
-                    log("[tunnel] 공개 주소가 {}회 응답하지 않아 cloudflared 를 다시 시작합니다.".format(fails))
+                if woke_from_sleep or fails >= 2:
+                    # 절전 복귀 직후 응답 없거나 2회 연속 실패 시 즉시 재시작한다.
+                    log("[tunnel] 공개 주소가 응답하지 않아(woke={}, fails={}) cloudflared 를 다시 시작합니다.".format(woke_from_sleep, fails))
                     fails = 0
                     proc = self.proc
                     try:
@@ -2899,7 +2917,7 @@ def serve_file_raw(h, query):
 
 
 # ------------------------------------------------------------------ 자기 업데이트
-AGENT_VERSION = "3.4.1"
+AGENT_VERSION = "3.4.2"
 UPDATE_BASE = os.environ.get(
     "PC_AGENT_UPDATE_BASE", "https://gukiya123-ship-it.github.io/pc-remote"
 ).rstrip("/")

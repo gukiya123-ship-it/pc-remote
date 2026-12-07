@@ -1,5 +1,5 @@
 {
-  "version": "3.4.1",
+  "version": "3.4.2",
   "url": "https://gukiya123-ship-it.github.io/pc-remote/pc-agent.py",
-  "notes": "3.4.1: cloudflared 오류 로그의 api.trycloudflare.com 오인 차단, 429 재시도 대기(12초)"
+  "notes": "3.4.2: 절전 복귀 감지 즉시 터널 복구 및 ntfy 재동기화, 실패 시 15초 재시도"
 }
