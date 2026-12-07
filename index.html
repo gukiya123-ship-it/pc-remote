@@ -598,7 +598,10 @@
         <button data-aimode="aside">어사이드 (Aside)</button>
       </div>
       <div id="aiChipperPane">
-      <textarea id="aiGoal" rows="2" placeholder="예: 크롬 열어서 네이버에서 오늘 날씨 검색해줘" spellcheck="false"></textarea>
+      <div style="position:relative">
+        <textarea id="aiGoal" rows="2" placeholder="예: 크롬 열어서 네이버에서 오늘 날씨 검색해줘" spellcheck="false" style="padding-right:36px"></textarea>
+        <button class="small" id="btnAiGoalClear" title="입력창 비우기" aria-label="입력창 비우기" style="position:absolute;top:6px;right:6px;padding:3px 8px;min-height:0">×</button>
+      </div>
       <div class="row tight" style="margin-top:8px">
         <span class="hint">권한</span>
         <div class="seg" id="aiPermSeg" role="group" aria-label="치퍼 AI 권한 모드">
@@ -640,7 +643,10 @@
       </div>
       <div id="aiAsidePane" class="hide">
         <div class="statusline" id="asideState">어사이드 연결 확인 중…</div>
-        <textarea id="asidePrompt" rows="2" placeholder="예: 크롬 열어서 네이버에서 오늘 날씨 검색해줘" spellcheck="false" style="margin-top:8px"></textarea>
+        <div style="position:relative;margin-top:8px">
+          <textarea id="asidePrompt" rows="2" placeholder="예: 크롬 열어서 네이버에서 오늘 날씨 검색해줘" spellcheck="false" style="padding-right:36px"></textarea>
+          <button class="small" id="btnAsidePromptClear" title="입력창 비우기" aria-label="입력창 비우기" style="position:absolute;top:6px;right:6px;padding:3px 8px;min-height:0">×</button>
+        </div>
         <div class="row tight" style="margin-top:8px">
           <span class="hint">권한</span>
           <div class="seg" id="asidePermSeg" role="group" aria-label="어사이드 권한 모드">
@@ -960,7 +966,7 @@
 
       <div class="card">
         <h2>ℹ️ 정보</h2>
-        <div class="kv"><span>앱</span><b>PC 원격제어 3.5.7</b></div>
+        <div class="kv"><span>앱</span><b>PC 원격제어 3.5.8</b></div>
         <div class="kv"><span>연결 방식</span><b>WebSocket 직통</b></div>
         <div class="kv"><span>주소</span><b id="infoUrl" style="max-width:60%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">–</b></div>
       </div>
@@ -969,6 +975,6 @@
 </main>
 
 <div class="toast" id="toast"></div>
-<script src="./app.js?v=3.5.7"></script>
+<script src="./app.js?v=3.5.8"></script>
 </body>
 </html>

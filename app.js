@@ -2336,6 +2336,20 @@
   $("btnAiStop").addEventListener("click", aiStop);
   $("btnAiChatClear").addEventListener("click", aiChatClear);
   $("btnAiNewChat").addEventListener("click", aiNewChat);
+  if ($("btnAiGoalClear")) {
+    $("btnAiGoalClear").addEventListener("click", function () {
+      $("aiGoal").value = "";
+      $("aiGoal").focus();
+      haptic(5);
+    });
+  }
+  if ($("btnAsidePromptClear")) {
+    $("btnAsidePromptClear").addEventListener("click", function () {
+      $("asidePrompt").value = "";
+      $("asidePrompt").focus();
+      haptic(5);
+    });
+  }
   $("aiGoal").addEventListener("keydown", function (e) {
     if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); aiRun(); }
   });
