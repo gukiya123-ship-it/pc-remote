@@ -2373,9 +2373,8 @@
   function aiStatus(text) {
     var el = $("aiNow");
     if (!el) return;
-    if (!text) { el.style.display = "none"; el.textContent = ""; return; }
-    el.style.display = "block";
-    el.textContent = text;
+    el.style.display = "none";
+    el.textContent = "";
   }
 
   function aiTrimLog() {
@@ -2536,7 +2535,8 @@
     $("aiPauseBox").classList.remove("hide");
     $("aiSteer").value = "";
     aiBadge("일시정지", "warn");
-    aiStatus(note || "일시정지했어요 · 화면을 직접 만져도 되고, [재개]를 누르면 그 화면에서 이어서 해요");
+    aiStatus("");
+    if (aiChat.liveId) aiChatUpdate(aiChat.liveId, { t: "잠깐 멈췄어요. 추가 지시를 보내거나 [재개]를 눌러 주세요." });
     haptic(20);
   }
 
@@ -2672,9 +2672,9 @@
       aiTrimLog();
       S.ai.history.push({ action: r.action, thought: r.thought, result: resText || "ok" });
       if (S.ai.history.length > 60) S.ai.history = S.ai.history.slice(-40);
-      setText("aiHint", "스텝 " + step + " · " + (r.thought || label || "진행 중"));
-      aiStatus("스텝 " + step + " · 지금 " + (label || "판단") + (r.thought ? " · " + r.thought : ""));
-      aiChatUpdate(aiChat.liveId, { t: "스텝 " + step + " · " + (r.thought || label || "진행 중") });
+      setText("aiHint", (r.thought || label || "진행 중"));
+      aiStatus("");
+      aiChatUpdate(aiChat.liveId, { t: r.thought || label || "화면을 보고 있어요…" });
       if (r.done) { ended = r.message || "완료했어요."; break; }
       await sleep(150);
     }
