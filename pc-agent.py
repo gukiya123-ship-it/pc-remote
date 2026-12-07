@@ -2917,7 +2917,7 @@ def serve_file_raw(h, query):
 
 
 # ------------------------------------------------------------------ 자기 업데이트
-AGENT_VERSION = "3.4.2"
+AGENT_VERSION = "3.4.3"
 UPDATE_BASE = os.environ.get(
     "PC_AGENT_UPDATE_BASE", "https://gukiya123-ship-it.github.io/pc-remote"
 ).rstrip("/")
@@ -3188,7 +3188,7 @@ def _as_float(value, default=None):
 def _extract_json(text):
     if not text:
         return None
-    raw = str(text).strip()
+    raw = re.sub(r"<think>[\s\S]*?</think>", "", str(text), flags=re.IGNORECASE).strip()
     if "```" in raw:
         for chunk in raw.split("```"):
             piece = chunk.strip()
@@ -3458,12 +3458,12 @@ def ai_step(body):
             },
         ],
         "temperature": 0.1,
-        "max_tokens": 400,
+        "max_tokens": 1200,
     }
     ai_t0 = time.monotonic()
     resp = _http_json(
         cfg["url"], payload=payload,
-        headers={"Authorization": "Bearer " + cfg["key"]}, timeout=30,
+        headers={"Authorization": "Bearer " + cfg["key"]}, timeout=45,
     )
     ai_elapsed = round(time.monotonic() - ai_t0, 2)
     if not isinstance(resp, dict):
@@ -3475,7 +3475,8 @@ def ai_step(body):
         raise RuntimeError("AI 호출 실패: " + _short(err, 160))
     try:
         choice = (resp.get("choices") or [{}])[0]
-        content = (choice.get("message") or {}).get("content") or ""
+        msg_obj = choice.get("message") or {}
+        content = msg_obj.get("content") or ""
     except (AttributeError, IndexError, TypeError):
         content = ""
     if isinstance(content, list):
@@ -3483,16 +3484,20 @@ def ai_step(body):
     parsed = _extract_json(content)
     act = _normalize_action(parsed, img_w, img_h) if parsed else None
     if not act:
-        return {
-            "ok": False,
-            "error": "AI가 실행할 수 있는 JSON 액션을 주지 않았습니다.",
-            "raw": _short(content, 300),
-            "model": resp.get("model") or model,
-            "ai_elapsed": ai_elapsed,
-            "retry": True,
-            "step": step,
-            "repeat_streak": streak,
-        }
+        clean_txt = re.sub(r"<think>[\s\S]*?</think>", "", str(content or ""), flags=re.IGNORECASE).strip()
+        if clean_txt:
+            act = {"type": "done", "thought": "답변 완료", "message": _short(clean_txt, 500)}
+        else:
+            return {
+                "ok": False,
+                "error": "AI 응답이 비어 있습니다. 다른 모델로 바꾸거나 다시 시도해 주세요.",
+                "raw": _short(content, 300),
+                "model": resp.get("model") or model,
+                "ai_elapsed": ai_elapsed,
+                "retry": False,
+                "step": step,
+                "repeat_streak": streak,
+            }
     if act["type"] == "done":
         nd, nw, nh, nhash, _m = _settled_frame("turbo")
         return {
