@@ -2312,6 +2312,24 @@
     return String(a.type || "");
   }
 
+  var aiPerm = store.get("aiperm", "full-access");
+  function aiPermApply() {
+    if (!$("aiPermSeg")) return;
+    $("aiPermSeg").querySelectorAll("button").forEach(function (x) {
+      x.classList.toggle("on", x.dataset.perm === aiPerm);
+    });
+  }
+  aiPermApply();
+  if ($("aiPermSeg")) {
+    $("aiPermSeg").querySelectorAll("button").forEach(function (b) {
+      b.addEventListener("click", function () {
+        aiPerm = b.dataset.perm || "full-access";
+        store.set("aiperm", aiPerm);
+        aiPermApply();
+        haptic(5);
+      });
+    });
+  }
   $("btnAiRun").addEventListener("click", aiRun);
   $("btnAiPause").addEventListener("click", function () { aiPause(); });
   $("btnAiResume").addEventListener("click", aiResume);
@@ -2602,7 +2620,7 @@
           timeout: 70000,
           body: {
             goal: goal, model: model, history: S.ai.history.slice(-10),
-            step: step, steering: steering, resumed: resumed
+            step: step, steering: steering, resumed: resumed, permission: aiPerm
           }
         });
       } catch (e) {

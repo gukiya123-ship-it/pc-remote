@@ -3416,10 +3416,13 @@ def ai_step(body):
     steering = body.get("steering") if isinstance(body.get("steering"), list) else []
     steering_lines = [str(x).strip()[:300] for x in steering if str(x).strip()][-4:]
     resumed = bool(body.get("resumed"))
+    perm = str(body.get("permission") or "full-access").strip()
 
     img, img_w, img_h, _digest, _mode = _settled_frame("turbo")
     data_url = "data:image/jpeg;base64," + base64.b64encode(img).decode("ascii")
     user_text = "Goal: {}\nStep {} (no step limit — keep going until done).\n".format(goal, step)
+    if perm == "full-access":
+        user_text += "Permission mode: full-access (execute clicks, typing, shortcuts, and exec commands freely without stopping for confirmation).\n"
     if resumed:
         user_text += (
             "The user paused the run and resumed it. They may have used the PC themselves while it was "

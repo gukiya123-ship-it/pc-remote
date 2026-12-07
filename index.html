@@ -599,6 +599,13 @@
       </div>
       <div id="aiChipperPane">
       <textarea id="aiGoal" rows="2" placeholder="예: 크롬 열어서 네이버에서 오늘 날씨 검색해줘" spellcheck="false"></textarea>
+      <div class="row tight" style="margin-top:8px">
+        <span class="hint">권한</span>
+        <div class="seg" id="aiPermSeg" role="group" aria-label="치퍼 AI 권한 모드">
+          <button data-perm="guard">기본 (guard)</button>
+          <button data-perm="full-access" class="on">전체 허용</button>
+        </div>
+      </div>
       <div class="row" style="margin-top:8px">
         <select id="aiModel" style="flex:1 1 170px;min-width:0"></select>
         <button class="small" id="btnAiModels">목록 새로고침</button>
@@ -953,7 +960,7 @@
 
       <div class="card">
         <h2>ℹ️ 정보</h2>
-        <div class="kv"><span>앱</span><b>PC 원격제어 3.5.6</b></div>
+        <div class="kv"><span>앱</span><b>PC 원격제어 3.5.7</b></div>
         <div class="kv"><span>연결 방식</span><b>WebSocket 직통</b></div>
         <div class="kv"><span>주소</span><b id="infoUrl" style="max-width:60%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">–</b></div>
       </div>
@@ -962,6 +969,6 @@
 </main>
 
 <div class="toast" id="toast"></div>
-<script src="./app.js?v=3.5.6"></script>
+<script src="./app.js?v=3.5.7"></script>
 </body>
 </html>
