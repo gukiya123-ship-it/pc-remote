@@ -2316,6 +2316,8 @@
   $("btnAiPause").addEventListener("click", function () { aiPause(); });
   $("btnAiResume").addEventListener("click", aiResume);
   $("btnAiStop").addEventListener("click", aiStop);
+  $("btnAiChatClear").addEventListener("click", aiChatClear);
+  $("btnAiNewChat").addEventListener("click", aiNewChat);
   $("aiGoal").addEventListener("keydown", function (e) {
     if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); aiRun(); }
   });
@@ -2346,6 +2348,151 @@
 
   function aiTrimLog() {
     while (aiLog.children.length > 150) aiLog.removeChild(aiLog.firstChild);
+  }
+
+  /* ---- 치퍼 AI 대화(말풍선) ---- */
+  var AI_CHAT_KEY = "aichat";
+  var AI_CHAT_MAX = 40;
+  var aiChat = { list: [], seq: 0, liveId: "" };
+
+  function aiChatLoad() {
+    var raw = "";
+    try { raw = store.get(AI_CHAT_KEY, ""); } catch (e) { raw = ""; }
+    var arr = null;
+    if (raw) { try { arr = JSON.parse(raw); } catch (e) { arr = null; } }
+    if (!arr || !arr.length) return [];
+    return arr.filter(function (m) {
+      return m && m.t && (m.r === "me" || m.r === "ai");
+    }).slice(-AI_CHAT_MAX);
+  }
+
+  function aiChatSave() {
+    if (aiChat.list.length > AI_CHAT_MAX) aiChat.list = aiChat.list.slice(-AI_CHAT_MAX);
+    try { store.set(AI_CHAT_KEY, JSON.stringify(aiChat.list)); } catch (e) {}
+  }
+
+  function aiChatBubble(m) {
+    var wrap = el("div", "msg " + (m.r === "me" ? "me" : "ai" + (m.st ? " " + m.st : "")));
+    wrap.setAttribute("data-id", m.id || "");
+    var bubble = el("div", "bubble");
+    if (m.r === "ai" && m.st === "run") {
+      bubble.appendChild(el("span", "spin"));
+      bubble.appendChild(document.createTextNode(m.t || "화면을 보고 있어요…"));
+    } else {
+      bubble.textContent = m.t || "";
+    }
+    wrap.appendChild(bubble);
+    var meta = el("div", "meta");
+    meta.appendChild(el("b", "", m.r === "me" ? "나" : "치퍼 AI"));
+    meta.appendChild(document.createTextNode(" · " + asideClock(m.ts)));
+    if (m.note) meta.appendChild(document.createTextNode(" · " + m.note));
+    wrap.appendChild(meta);
+    return wrap;
+  }
+
+  function aiChatRender() {
+    var box = $("aiChat");
+    if (!box) return;
+    box.innerHTML = "";
+    if (!aiChat.list.length) {
+      box.appendChild(el("div", "aside-empty", "아직 대화가 없어요. 위에 지시를 적고 [AI 실행]을 누르면 여기에 말풍선으로 쌓여요."));
+      return;
+    }
+    for (var i = 0; i < aiChat.list.length; i++) box.appendChild(aiChatBubble(aiChat.list[i]));
+    box.scrollTop = box.scrollHeight;
+  }
+
+  function aiChatPush(m) {
+    m.id = "c" + (aiChat.seq++) + "_" + Date.now().toString(36);
+    m.ts = Date.now();
+    aiChat.list.push(m);
+    aiChatSave();
+    var box = $("aiChat");
+    if (box) {
+      var empty = box.querySelector(".aside-empty");
+      if (empty && empty.parentNode === box) box.removeChild(empty);
+      box.appendChild(aiChatBubble(m));
+      box.scrollTop = box.scrollHeight;
+    }
+    return m.id;
+  }
+
+  function aiChatUpdate(id, patch) {
+    if (!id) return;
+    var m = null;
+    for (var i = 0; i < aiChat.list.length; i++) {
+      if (aiChat.list[i].id === id) { m = aiChat.list[i]; break; }
+    }
+    if (!m) return;
+    var changed = false;
+    for (var k in patch) {
+      if (m[k] !== patch[k]) { m[k] = patch[k]; changed = true; }
+    }
+    if (!changed) return;
+    aiChatSave();
+    var box = $("aiChat");
+    var old = null;
+    if (box) {
+      var nodes = box.querySelectorAll(".msg");
+      for (var j = 0; j < nodes.length; j++) {
+        if (nodes[j].getAttribute("data-id") === id) { old = nodes[j]; break; }
+      }
+    }
+    if (!box || !old) { aiChatRender(); return; }
+    var atBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 80;
+    box.replaceChild(aiChatBubble(m), old);
+    if (atBottom) box.scrollTop = box.scrollHeight;
+  }
+
+  function aiChatWipe() {
+    aiChat.list = [];
+    aiChat.liveId = "";
+    aiChatSave();
+    aiChatRender();
+  }
+
+  function aiChatClear() {
+    if (S.ai.running) { toast("실행 중에는 비울 수 없어요. [중지]를 먼저 눌러 주세요.", true); return; }
+    if (!aiChat.list.length) { toast("지울 대화가 없어요."); return; }
+    aiChatWipe();
+    haptic(8);
+    toast("대화를 비웠어요");
+  }
+
+  function aiNewChat() {
+    if (S.ai.running) { toast("실행 중이에요. [중지]를 누른 뒤 새 대화를 시작해 주세요.", true); return; }
+    aiChatWipe();
+    aiLog.innerHTML = "";
+    aiStatus("");
+    setText("aiHint", "스텝 제한 없음");
+    aiBadge("대기");
+    $("aiGoal").value = "";
+    haptic(10);
+    toast("새 대화를 시작해요");
+  }
+
+  function aiChatInit() {
+    aiChat.list = aiChatLoad();
+    var stale = false;
+    aiChat.list.forEach(function (m) {
+      if (m.st === "run") { m.st = "stop"; m.note = "새로고침으로 결과 미확인"; stale = true; }
+    });
+    if (stale) aiChatSave();
+    aiChatRender();
+  }
+
+  // 이전 대화 맥락(최근 완료된 턴)을 새 실행의 초기 history에 살짝 실어 이어서 대화할 수 있게 한다.
+  function aiChatSeedHistory() {
+    var seed = [];
+    for (var i = 0; i < aiChat.list.length; i++) {
+      var m = aiChat.list[i];
+      if (m.r === "me") {
+        seed.push({ action: { type: "user" }, thought: "이전 사용자 지시: " + String(m.t || "").slice(0, 120), result: "ok" });
+      } else if (m.r === "ai" && m.st === "ok") {
+        seed.push({ action: { type: "done" }, thought: "이전 AI 답변: " + String(m.t || "").slice(0, 160), result: "ok" });
+      }
+    }
+    return seed.slice(-6);
   }
 
   // 일시정지: 스텝과 스텝 사이에서 멈춘다(지금 하는 동작은 끝까지 두고 멈춤).
@@ -2393,9 +2540,13 @@
     if (!S.url) { toast("PC에 연결해 주세요.", true); return; }
     var model = resolveModel();
     S.model = model; store.set("model", model);
-    S.ai = { running: true, stop: false, step: 0, history: [], paused: false, steering: [], resumed: false, fails: 0 };
+    var seedHistory = aiChatSeedHistory();
+    S.ai = { running: true, stop: false, step: 0, history: seedHistory, paused: false, steering: [], resumed: false, fails: 0 };
     aiLog.innerHTML = "";
     $("aiGoal").value = "";  // 보낸 지시는 바로 비워 다음 지시를 바로 칠 수 있게 한다.
+    aiChatPush({ r: "me", t: goal });
+    var liveId = aiChatPush({ r: "ai", t: "화면을 보고 있어요…", st: "run" });
+    aiChat.liveId = liveId;
     $("btnAiRun").disabled = true;
     $("btnAiPause").disabled = false;
     $("btnAiPause").textContent = "일시정지";
@@ -2469,12 +2620,19 @@
       if (S.ai.history.length > 60) S.ai.history = S.ai.history.slice(-40);
       setText("aiHint", "스텝 " + step + " · " + (r.thought || label || "진행 중"));
       aiStatus("스텝 " + step + " · 지금 " + (label || "판단") + (r.thought ? " · " + r.thought : ""));
+      aiChatUpdate(liveId, { t: "스텝 " + step + " · " + (r.thought || label || "진행 중") });
       if (r.done) { ended = r.message || "완료했어요."; break; }
       await sleep(150);
     }
     var stopped = S.ai.stop;
     if (!ended) ended = stopped ? "중지했어요 (스텝 " + S.ai.step + "까지 했어요)" : "끝났어요.";
     S.ai.running = false; S.ai.stop = false; S.ai.paused = false;
+    aiChatUpdate(liveId, {
+      t: ended,
+      st: stopped ? "stop" : (isErr ? "err" : "ok"),
+      note: model + " · " + S.ai.step + "스텝"
+    });
+    aiChat.liveId = "";
     $("btnAiRun").disabled = false;
     $("btnAiPause").disabled = true;
     $("btnAiPause").textContent = "일시정지";
@@ -3231,6 +3389,7 @@
     }
     asideModelApply(aside.model);
     asideSessionLabel();
+    aiChatInit();
     asideChatInit();
     $("asidePermSeg").querySelectorAll("button").forEach(function (x) {
       x.classList.toggle("on", x.dataset.perm === aside.perm);

@@ -619,8 +619,17 @@
           <span class="hint">지시 없이 그냥 재개해도 돼요.</span>
         </div>
       </div>
+      <div class="row tight chat-bar">
+        <button class="small primary" id="btnAiNewChat">＋ 새 대화</button>
+        <span class="hint" id="aiChatHint">지시와 답변이 말풍선으로 쌓여요</span>
+        <button class="small" id="btnAiChatClear" style="margin-left:auto">대화 비우기</button>
+      </div>
+      <div class="aside-chat" id="aiChat" role="group" aria-label="치퍼 AI 대화"></div>
       <p class="hint" style="margin:8px 0 0">AI가 보내는 클릭·입력·실행은 PC에 바로 적용돼요. 스텝 제한 없이 끝날 때까지 하고, [일시정지]·[중지]로 언제든 멈춰요.</p>
-      <div class="ai-log" id="aiLog"></div>
+      <details class="rawlog" id="aiRawBox">
+        <summary>상세 실행 로그·스크린샷 보기</summary>
+        <div class="ai-log" id="aiLog"></div>
+      </details>
       </div>
       <div id="aiAsidePane" class="hide">
         <div class="statusline" id="asideState">어사이드 연결 확인 중…</div>
@@ -944,7 +953,7 @@
 
       <div class="card">
         <h2>ℹ️ 정보</h2>
-        <div class="kv"><span>앱</span><b>PC 원격제어 3.5.4</b></div>
+        <div class="kv"><span>앱</span><b>PC 원격제어 3.5.5</b></div>
         <div class="kv"><span>연결 방식</span><b>WebSocket 직통</b></div>
         <div class="kv"><span>주소</span><b id="infoUrl" style="max-width:60%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">–</b></div>
       </div>
@@ -953,6 +962,6 @@
 </main>
 
 <div class="toast" id="toast"></div>
-<script src="./app.js?v=3.5.4"></script>
+<script src="./app.js?v=3.5.5"></script>
 </body>
 </html>
