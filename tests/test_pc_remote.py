@@ -81,11 +81,15 @@ def test_html():
                  "typeLive", "asideRawBox"):
         check("요소 있음: " + need, ('id="%s"' % need) in html)
     check("상세 실행 로그가 details 안", '<details class="rawlog"' in html and "상세 실행 로그 보기" in html)
-    check("app.js 캐시 버스터 3.4.3", 'app.js?v=3.4.3' in html)
-    sw = open(os.path.join(ROOT, "sw.js"), encoding="utf-8").read()
-    check("sw.js 캐시 버전", "pc-remote-v3-4-3" in sw and "app.js?v=3.4.3" in sw)
+    # 버전은 agent-version.json 하나를 기준으로 html·sw 캐시 버스터·에이전트가 같은지 본다.
     av = json.load(open(os.path.join(ROOT, "agent-version.json"), encoding="utf-8"))
-    check("agent-version.json 3.4.0", av.get("version") == "3.4.0", av.get("version"))
+    ver = str(av.get("version") or "")
+    check("agent-version.json 버전 형식", bool(re.match(r"^\d+\.\d+\.\d+$", ver)), ver)
+    check("app.js 캐시 버스터 = 버전", ('app.js?v=' + ver) in html, ver)
+    sw = open(os.path.join(ROOT, "sw.js"), encoding="utf-8").read()
+    check("sw.js 캐시 버전", ("pc-remote-v" + ver.replace(".", "-")) in sw and ("app.js?v=" + ver) in sw, ver)
+    agent_src = open(os.path.join(ROOT, "pc-agent.py"), encoding="utf-8").read()
+    check("에이전트 AGENT_VERSION 일치", ('AGENT_VERSION = "%s"' % ver) in agent_src, ver)
     for token in ("muse-ember", "openai/gpt-5.6-sol", "anthropic/claude-sonnet-5.5", "google/gemini-3.0-pro"):
         check("어사이드 모델 옵션: " + token, ('value="%s"' % token) in html)
     check("치퍼 기본 모델 muse-ember", 'var FALLBACK_MODELS = [\n    "muse-ember"' in js)
