@@ -31,6 +31,17 @@ cloudflared 가 없으면 안내만 남기고 로컬 서버는 계속 돈다.
   - /open_url: 주소가 아니면 네이버·구글 검색으로 열기
   - /windows: 닫히는 중·화면 밖 좀비 창 제외
 
+3.6 (AI 자동조작 속도·지능)
+  - /ai/step 응답에서 화면(base64) 제거 — 매 스텝 터널 왕복 약 60KB 감소(디버그는 body.shot=true)
+  - 화면 안정화 감지를 320px 썸네일 해시로 → 전체 캡처는 안정된 뒤 1회만
+  - mss 인스턴스 스레드별 재사용, 스트리밍 락과 AI 캡처 락 분리
+  - AI 판단용 캡처를 1536px·q70 으로 분리(폰 미리보기 turbo 1280·q35 는 그대로)
+  - UI Automation 요소 목록([번호] 종류 "이름" 좌표)을 모델에 함께 주고 번호로 클릭(실패 시 좌표 폴백)
+  - 한 스텝에 최대 3개 연속 액션(actions 배열) → 스텝 수 감소
+  - 구조화 히스토리(스텝·액션·결과·화면 변화·생각) + plan 상태 + think 보존
+  - JSON 파싱 실패·없는 요소 번호는 같은 스텝에서 한 번 더 요청(에러 피드백)
+  - 캡처·좌표 기준을 활성 창이 있는 모니터로(듀얼 모니터 오클릭 방지)
+
 3.3 (어사이드 CLI 연동)
   - /aside/run    PC에 설치된 어사이드(aside.exe)에 지시를 넘겨 백그라운드 실행(job_id)
   - /aside/status 실행 상태 · 실시간 출력 · 세션 ID(ses_...) 조회(offset 으로 새 줄만)
@@ -80,8 +91,17 @@ MODE_ALIASES = {
     "high": "sharp", "hd": "sharp", "full": "sharp",
 }
 SHOT_WAIT = 0.12  # 조작 뒤 화면이 반영될 시간
-_FRAME_LOCK = threading.Lock()
+# 캡처 락은 용도별로 나눈다. 폰 미리보기(스트리밍)와 AI 판단용 캡처가 서로를 기다리지 않게.
+_STREAM_LOCK = threading.Lock()
+_AI_CAPTURE_LOCK = threading.Lock()
+_FRAME_LOCK = _STREAM_LOCK  # 옛 이름(내부 호환)
 CAPTURE = {"error": ""}
+
+# AI 판단용 캡처 설정. 폰 미리보기(turbo 1280·q35)와 따로 두어 작은 UI 글자가 읽히게 한다.
+AI_CAPTURE = {"width": 1536, "quality": 70, "max": 260_000}
+SETTLE_THUMB_WIDTH = 320  # 화면 안정화 감지는 320px 썸네일 해시로(JPEG 인코딩 없이)
+AI_BATCH_MAX = 3          # 한 스텝에 이어서 실행할 최대 액션 수
+AI_HISTORY_MAX = 24       # 모델에 넘기는 히스토리 스텝 수
 # 입력 장치가 없는 환경(헤드리스 테스트)에서 조작을 성공으로 시뮬레이트한다.
 DRY_RUN = os.environ.get("PC_AGENT_DRY_RUN", "").strip().lower() in ("1", "true", "yes")
 TOKEN_FILE = "pc-agent-token.txt"
@@ -467,18 +487,158 @@ def on_tunnel_url(url):
 
 
 # ------------------------------------------------------------------ 화면
+# mss 인스턴스는 스레드마다 하나씩 만들어 재사용한다(캡처마다 새로 만들던 생성 비용 제거).
+# mss 인스턴스는 스레드 안전하지 않으므로 스트리밍 스레드와 AI 스레드가 각자 것을 쓴다.
+_CAPTURE_LOCAL = threading.local()
+
+
+def _mss_sct(reset=False):
+    """이 스레드의 mss 인스턴스(없으면 만들어 재사용). reset=True 면 버리고 새로 만든다."""
+    sct = getattr(_CAPTURE_LOCAL, "sct", None)
+    if reset and sct is not None:
+        try:
+            sct.close()
+        except Exception:
+            pass
+        sct = None
+        _CAPTURE_LOCAL.sct = None
+    if sct is None:
+        import mss
+
+        sct = mss.mss()
+        _CAPTURE_LOCAL.sct = sct
+    return sct
+
+
+def _foreground_hwnd():
+    """활성 창 핸들(Windows). 없으면 0."""
+    if os.name != "nt":
+        return 0
+    try:
+        _ctypes, _wintypes, u32 = _u32()
+        return int(u32.GetForegroundWindow() or 0)
+    except Exception:
+        return 0
+
+
+def _window_rect(hwnd):
+    """창의 화면 좌표 (left, top, right, bottom). 실패하면 None."""
+    if not hwnd:
+        return None
+    try:
+        ctypes, wintypes, u32 = _u32()
+        rect = wintypes.RECT()
+        if u32.GetWindowRect(hwnd, ctypes.byref(rect)):
+            if rect.right > rect.left and rect.bottom > rect.top:
+                return (int(rect.left), int(rect.top), int(rect.right), int(rect.bottom))
+    except Exception:
+        pass
+    return None
+
+
+def _pick_monitor(monitors, rect):
+    """monitors 중 rect(창)와 가장 많이 겹치는 것을 고른다. 겹치는 것이 없으면 None."""
+    if not monitors or not rect:
+        return None
+    rl, rt, rr, rb = rect
+    best, best_area = None, 0
+    for mon in monitors:
+        try:
+            ml = int(mon.get("left") or 0)
+            mt = int(mon.get("top") or 0)
+            mw = int(mon.get("width") or 0)
+            mh = int(mon.get("height") or 0)
+        except (TypeError, ValueError):
+            continue
+        if mw <= 0 or mh <= 0:
+            continue
+        ow = min(ml + mw, rr) - max(ml, rl)
+        oh = min(mt + mh, rb) - max(mt, rt)
+        if ow > 0 and oh > 0:
+            area = ow * oh
+            if area > best_area:
+                best, best_area = mon, area
+    return dict(best) if best else None
+
+
+def _default_monitor(sct=None):
+    """캡처 도구를 못 써도 쓸 수 있는 기본(주 모니터) 영역."""
+    try:
+        sct = sct or _mss_sct()
+        mons = sct.monitors
+        if len(mons) > 1 and mons[1].get("width"):
+            return dict(mons[1])
+        if mons and mons[0].get("width"):
+            return dict(mons[0])
+    except Exception:
+        pass
+    size = screen_size()
+    return {"left": 0, "top": 0, "width": int(size.get("w") or 1), "height": int(size.get("h") or 1)}
+
+
+def capture_target():
+    """지금 캡처·좌표 기준이 되는 모니터. 활성 창이 있는 모니터를 먼저 본다(듀얼 모니터 오클릭 방지).
+
+    창이 없거나 화면 밖이면 주 모니터. 반환값은 mss 모니터 dict(left, top, width, height).
+    """
+    try:
+        sct = _mss_sct()
+        monitors = list(sct.monitors[1:]) or list(sct.monitors)
+    except Exception:
+        return _default_monitor()
+    primary = _default_monitor()
+    rect = _window_rect(_foreground_hwnd())
+    if rect:
+        mon = _pick_monitor(monitors, rect)
+        if mon:
+            return mon
+    return primary
+
+
+def _virtual_bounds():
+    """모든 모니터를 합친 영역(상대 이동 클램프용). 못 읽으면 주 모니터."""
+    try:
+        sct = _mss_sct()
+        all_mon = sct.monitors[0]
+        if all_mon.get("width") and all_mon.get("height"):
+            return dict(all_mon)
+    except Exception:
+        pass
+    return _default_monitor()
+
+
+def _as_monitor(value):
+    """요청에 실려 온 모니터 정보(작업 시점 기준)를 검증해 dict 로. 없으면 None."""
+    if not isinstance(value, dict):
+        return None
+    try:
+        mon = {
+            "left": int(value.get("left") or 0),
+            "top": int(value.get("top") or 0),
+            "width": int(value.get("width") or 0),
+            "height": int(value.get("height") or 0),
+        }
+    except (TypeError, ValueError):
+        return None
+    if mon["width"] <= 0 or mon["height"] <= 0:
+        return None
+    return mon
+
+
 def screen_size():
     global SCREEN
     try:
-        import mss
-
-        with mss.mss() as sct:
-            mon = sct.monitors[1]
-            if mon["width"] and mon["height"]:
-                SCREEN = {"w": int(mon["width"]), "h": int(mon["height"])}
-                return SCREEN
+        sct = _mss_sct()
+        mon = sct.monitors[1]
+        if mon["width"] and mon["height"]:
+            SCREEN = {"w": int(mon["width"]), "h": int(mon["height"])}
+            return SCREEN
     except Exception as exc:
         log("화면 크기를 읽지 못했습니다:", exc)
+        try:
+            _mss_sct(reset=True)
+        except Exception:
+            pass
     try:
         import tkinter
 
@@ -605,26 +765,32 @@ def _encode_jpeg(img, q0, fx=None, fy=None, cap=None):
     return data
 
 
-def grab_jpeg(quality=55, width=1280, cursor=True, max_bytes=None):
-    """주 모니터를 캡처해 width 폭 JPEG 로 만든다. max_bytes 를 넘지 않게 품질/폭을 낮춘다.
+def grab_jpeg(quality=55, width=1280, cursor=True, max_bytes=None, monitor=None):
+    """모니터 한 대를 캡처해 width 폭 JPEG 로 만든다. max_bytes 를 넘지 않게 품질/폭을 낮춘다.
 
     mss 는 마우스 커서를 담지 않으므로, 캡처 뒤에 현재 커서 위치를 읽어
     리사이즈된 이미지 위에 직접 그려 넣는다(폰에서 커서 위치가 바로 보이게).
+    monitor 를 주면 그 모니터를, 없으면 활성 창이 있는 모니터를 캡처한다.
     """
-    import mss
     from PIL import Image
 
     cap = int(max_bytes or MAX_JPEG_BYTES)
+    mon = _as_monitor(monitor) or capture_target()
 
-    with mss.mss() as sct:
-        monitor = sct.monitors[1]
-        shot = sct.grab(monitor)
-        img = Image.frombytes("RGB", shot.size, shot.bgra, "raw", "BGRX")
-        origin = (int(monitor.get("left") or 0), int(monitor.get("top") or 0))
-        mon_size = (
-            int(monitor.get("width") or img.width),
-            int(monitor.get("height") or img.height),
-        )
+    try:
+        sct = _mss_sct()
+        shot = sct.grab(mon)
+    except Exception:
+        # 오래 쓴 mss 인스턴스가 죽었으면 한 번만 새로 만들어 다시 시도한다.
+        _mss_sct(reset=True)
+        sct = _mss_sct()
+        shot = sct.grab(mon)
+    img = Image.frombytes("RGB", shot.size, shot.bgra, "raw", "BGRX")
+    origin = (int(mon.get("left") or 0), int(mon.get("top") or 0))
+    mon_size = (
+        int(mon.get("width") or img.width),
+        int(mon.get("height") or img.height),
+    )
 
     spot = cursor_fraction(origin, mon_size) if cursor else None
     fx, fy = spot if spot else (None, None)
@@ -668,7 +834,7 @@ def grab_frame(mode="balanced", cursor=True, max_bytes=None):
     if max_bytes:
         cap = min(cap, int(max_bytes))
     try:
-        with _FRAME_LOCK:
+        with _STREAM_LOCK:
             data, w, h = grab_jpeg(quality, width, cursor=cursor, max_bytes=cap)
         CAPTURE["error"] = ""
     except Exception as exc:
@@ -777,20 +943,23 @@ def _fast_set_cursor(x, y):
         return False
 
 
-def _point(rx, ry):
-    size = screen_size()
-    w = size.get("w") or 1
-    h = size.get("h") or 1
-    x = int(max(0.0, min(1.0, float(rx))) * (w - 1))
-    y = int(max(0.0, min(1.0, float(ry))) * (h - 1))
+def _point(rx, ry, monitor=None):
+    """0~1 비율 좌표를 화면 픽셀로. monitor 를 주면 그 모니터 기준(캡처한 화면과 같은 기준)."""
+    mon = _as_monitor(monitor) or capture_target()
+    w = mon.get("width") or 1
+    h = mon.get("height") or 1
+    left = mon.get("left") or 0
+    top = mon.get("top") or 0
+    x = int(left + max(0.0, min(1.0, float(rx))) * (w - 1))
+    y = int(top + max(0.0, min(1.0, float(ry))) * (h - 1))
     return x, y
 
 
-def do_click(rx, ry, button="left"):
+def do_click(rx, ry, button="left", monitor=None):
     if DRY_RUN:
         return {"ok": True, "dry_run": True, "x": 0, "y": 0, "button": button}
     pyautogui = _pyautogui()
-    x, y = _point(rx, ry)
+    x, y = _point(rx, ry, monitor)
     pyautogui.moveTo(x, y, duration=0)
     time.sleep(0.05)
     if button == "right":
@@ -802,12 +971,12 @@ def do_click(rx, ry, button="left"):
     return {"ok": True, "x": x, "y": y, "button": button}
 
 
-def do_scroll(dy, rx=None, ry=None):
+def do_scroll(dy, rx=None, ry=None, monitor=None):
     if DRY_RUN:
         return {"ok": True, "dry_run": True, "dy": int(dy)}
     pyautogui = _pyautogui()
     if rx is not None and ry is not None:
-        pyautogui.moveTo(*_point(rx, ry), duration=0)
+        pyautogui.moveTo(*_point(rx, ry, monitor), duration=0)
         time.sleep(0.03)
     pyautogui.scroll(int(dy))
     return {"ok": True, "dy": int(dy)}
@@ -828,6 +997,12 @@ def do_move(dx=None, dy=None, rx=None, ry=None):
     size = _screen_cached()
     w = size.get("w") or 1
     h = size.get("h") or 1
+    # 상대 이동 클램프는 모든 모니터를 합친 영역 기준(보조 모니터에서 튀지 않게)
+    virtual = _virtual_bounds()
+    vx = int(virtual.get("left") or 0)
+    vy = int(virtual.get("top") or 0)
+    vw = int(virtual.get("width") or w)
+    vh = int(virtual.get("height") or h)
     fast = _fast_cursor()
     if fast is not None:
         cur_x, cur_y = fast
@@ -839,14 +1014,13 @@ def do_move(dx=None, dy=None, rx=None, ry=None):
             cur_x, cur_y = w // 2, h // 2
 
     if rx is not None and ry is not None:
-        x = int(max(0.0, min(1.0, float(rx))) * (w - 1))
-        y = int(max(0.0, min(1.0, float(ry))) * (h - 1))
+        x, y = _point(rx, ry)
         mode = "abs"
     else:
         step_x = max(-6000.0, min(6000.0, float(dx or 0)))
         step_y = max(-6000.0, min(6000.0, float(dy or 0)))
-        x = max(0, min(w - 1, cur_x + int(round(step_x))))
-        y = max(0, min(h - 1, cur_y + int(round(step_y))))
+        x = max(vx, min(vx + vw - 1, cur_x + int(round(step_x))))
+        y = max(vy, min(vy + vh - 1, cur_y + int(round(step_y))))
         mode = "rel"
     # Windows 는 SetCursorPos 로 바로(20ms 강제 대기 없음), 그 밖의 OS 는 pyautogui 로
     if not _fast_set_cursor(x, y):
@@ -2543,7 +2717,7 @@ def perform_action(body):
         button = str(body.get("button") or "left").lower()
         if button not in ("left", "right", "double"):
             button = "left"
-        return do_click(rx, ry, button)
+        return do_click(rx, ry, button, _as_monitor(body.get("monitor")))
     if kind == "move":
         if body.get("rx") is not None and body.get("ry") is not None:
             return do_move(rx=body.get("rx"), ry=body.get("ry"))
@@ -2557,7 +2731,7 @@ def perform_action(body):
     if kind == "mouse_btn":
         return do_mouse_btn(body.get("button") or "left", body.get("action") or "click")
     if kind == "scroll":
-        return do_scroll(int(body.get("dy") or 0), body.get("rx"), body.get("ry"))
+        return do_scroll(int(body.get("dy") or 0), body.get("rx"), body.get("ry"), _as_monitor(body.get("monitor")))
     if kind == "type":
         text = str(body.get("text") or "")
         if not text:
@@ -2966,7 +3140,7 @@ def serve_file_raw(h, query):
 
 
 # ------------------------------------------------------------------ 자기 업데이트
-AGENT_VERSION = "3.4.4"
+AGENT_VERSION = "3.6.0"
 UPDATE_BASE = os.environ.get(
     "PC_AGENT_UPDATE_BASE", "https://gukiya123-ship-it.github.io/pc-remote"
 ).rstrip("/")
@@ -3101,10 +3275,17 @@ AI_CONFIG_PATH = os.path.join(SCRIPT_DIR, "pc-agent-ai.json")
 AI_CONFIG = {}
 AI_MODELS_CACHE = {"at": 0.0, "ids": [], "error": ""}
 
-AI_SYSTEM_PROMPT = """You are the brain of a remote PC control agent. You see a screenshot of a Windows PC and decide ONE action per step.
+AI_SYSTEM_PROMPT = """You are the brain of a remote PC control agent. You see a screenshot of a Windows PC and decide the next action(s) for this step.
 
-Return ONLY one JSON object, no prose, no markdown fence. Exactly one of these shapes:
-{"thought":"한국어 한 줄 이유","action":"click","rx":0.42,"ry":0.35,"button":"left"}
+Return ONLY one JSON object, no prose, no markdown fence. Every reply carries:
+- "thought": one short Korean sentence, why you do this (it is shown to the user).
+- "plan": 3 to 5 short steps. Copy it forward in every reply and mark the ones you finished with "[x]".
+- "think" (optional): longer private reasoning, kept and given back to you next step.
+
+Shapes (one action, or up to 3 actions to run in order inside this step):
+{"thought":"검색창을 누르고 검색","plan":["[x] 크롬 열기","검색어 입력","결과 확인"],"action":"click","element":3}
+{"thought":"...","action":"click","rx":0.42,"ry":0.35,"button":"left"}
+{"thought":"...","actions":[{"action":"click","element":5},{"action":"type","text":"검색어"},{"action":"hotkey","keys":["enter"]}]}
 {"thought":"...","action":"type","text":"검색어","enter":true}
 {"thought":"...","action":"hotkey","keys":["win","d"]}
 {"thought":"...","action":"scroll","dy":-300}
@@ -3112,14 +3293,22 @@ Return ONLY one JSON object, no prose, no markdown fence. Exactly one of these s
 {"thought":"...","action":"wait","seconds":2}
 {"thought":"...","action":"done","message":"완료 요약"}
 
-Rules:
-- rx, ry are fractions from 0.0 to 1.0 of the screenshot size (image top-left = 0,0; bottom-right = 1,1). Never pixels.
+Clicking:
+- When a "UI elements" list is given, click the control by its number: {"action":"click","element":12}. The list prints each control's type, name and center, so this is the accurate way to press small buttons, menu items and checkboxes. Never use a number that is not in the list.
+- Without a number, use rx, ry: fractions from 0.0 to 1.0 of the screenshot size (image top-left = 0,0; bottom-right = 1,1). Never pixels.
 - button is "left", "right" or "double".
-- keys are lowercase key names, e.g. ["ctrl","t"], ["win","d"], ["enter"].
-- dy negative scrolls up, positive scrolls down.
+
+Batching (fewer, faster steps):
+- Put up to 3 actions that you are sure about in "actions" and they run in order with one screenshot at the end: e.g. click a search box, type the query, press enter.
+- If one fails, the rest are skipped. Do not batch when you must see the result of the first action before deciding the next.
+- keys are lowercase key names, e.g. ["ctrl","t"], ["win","d"], ["enter"]. dy negative scrolls up, positive scrolls down.
 - Use "exec" to launch programs or open a page directly, e.g. start chrome https://eclass3.cau.ac.kr / start notepad / explorer .
 - Use "wait" only when the screen is clearly still loading (spinner, blank window, "불러오는 중"); the agent already waits for the screen to settle after each action, so prefer acting.
-- The screenshot is the PC screen right now, captured after the previous action finished and the screen stopped changing. Decide from what you see in it, never from what you remember.
+
+What you get each step:
+- The current screenshot at high resolution, captured after the previous action finished and the screen stopped changing. Decide from what you see in it, never from what you remember.
+- A "UI elements" list of the foreground window's controls (type, name, center).
+- Your plan and a step list: what you did, what happened, and whether the screen changed. Read it; a step marked 화면 그대로 (no visible change) means that action did nothing.
 - There is NO step limit. Keep working until the goal is really done or it is clearly impossible. Never stop early to save steps or tokens; the run only ends on "done" (or when the user stops it).
 - The goal is usually Korean. Write "thought" and "message" in Korean, one short sentence.
 
@@ -3234,26 +3423,42 @@ def _as_float(value, default=None):
         return default
 
 
-def _extract_json(text):
-    if not text:
+THINK_RE = re.compile(r"<think>([\s\S]*?)</think>", re.IGNORECASE)
+
+
+def _split_think(text):
+    """<think>…</think> 추론을 떼어 보존하고, 남은 본문을 돌려준다."""
+    raw = str(text or "")
+    found = THINK_RE.findall(raw)
+    think = " ".join(" ".join(found).split()) if found else ""
+    body = THINK_RE.sub("", raw).strip()
+    return think[:1200], body
+
+
+def _loads_lenient(text):
+    """JSON 문자열을 관대하게 읽는다(트레일링 콤마·스마트 따옴표·제어문자 허용)."""
+    if not isinstance(text, str) or not text.strip():
         return None
-    raw = re.sub(r"<think>[\s\S]*?</think>", "", str(text), flags=re.IGNORECASE).strip()
-    if "```" in raw:
-        for chunk in raw.split("```"):
-            piece = chunk.strip()
-            if piece.lower().startswith("json"):
-                piece = piece[4:].strip()
-            if piece.startswith("{"):
-                raw = piece
-                break
-    start = raw.find("{")
-    if start < 0:
+    try:
+        return json.loads(text)
+    except ValueError:
+        pass
+    fixed = re.sub(r",\s*([}\]])", r"\1", text)
+    fixed = fixed.replace("“", '"').replace("”", '"').replace("‘", "'").replace("’", "'")
+    try:
+        return json.loads(fixed, strict=False)
+    except ValueError:
         return None
+
+
+def _json_candidates(raw):
+    """본문에서 균형이 맞는 JSON 객체 문자열을 앞에서부터(최대 4개)."""
+    out = []
+    start = -1
     depth = 0
     in_str = False
     esc = False
-    for i in range(start, len(raw)):
-        ch = raw[i]
+    for i, ch in enumerate(raw):
         if in_str:
             if esc:
                 esc = False
@@ -3263,16 +3468,50 @@ def _extract_json(text):
                 in_str = False
             continue
         if ch == '"':
-            in_str = True
+            if depth > 0:
+                in_str = True
         elif ch == "{":
+            if depth == 0:
+                start = i
             depth += 1
         elif ch == "}":
-            depth -= 1
-            if depth == 0:
-                try:
-                    return json.loads(raw[start : i + 1])
-                except ValueError:
-                    return None
+            if depth > 0:
+                depth -= 1
+                if depth == 0 and start >= 0:
+                    out.append(raw[start : i + 1])
+                    start = -1
+            if len(out) >= 4:
+                break
+    return out
+
+
+def _extract_json(text):
+    """모델 본문에서 첫 JSON 객체를 꺼낸다(코드펜스·think·잘못된 쉼표를 견딤)."""
+    if not text:
+        return None
+    _think, raw = _split_think(text)
+    if not raw:
+        raw = str(text)
+    stripped = raw.strip()
+    if stripped.startswith("["):
+        arr = _loads_lenient(stripped)
+        if isinstance(arr, list):
+            return {"actions": arr}
+    if "```" in raw:
+        for chunk in raw.split("```"):
+            piece = chunk.strip()
+            if piece.lower().startswith("json"):
+                piece = piece[4:].strip()
+            if piece.startswith("{") or piece.startswith("["):
+                obj = _loads_lenient(piece)
+                if isinstance(obj, dict):
+                    return obj
+                if isinstance(obj, list):
+                    return {"actions": obj}
+    for cand in _json_candidates(raw):
+        obj = _loads_lenient(cand)
+        if isinstance(obj, dict):
+            return obj
     return None
 
 
@@ -3292,6 +3531,21 @@ def _normalize_action(obj, img_w=0, img_h=0):
     kind = str(pick("action", "action_type", "type", "name") or "").strip().lower()
     thought = _short(pick("thought", "reason", "why"), 200)
     if kind in ("click", "left_click", "double_click", "right_click", "tap"):
+        button = str(pick("button") or "left").lower()
+        if kind == "double_click":
+            button = "double"
+        elif kind == "right_click":
+            button = "right"
+        if button not in ("left", "right", "double"):
+            button = "left"
+        elem = pick("element", "element_index", "elem", "element_id", "index")
+        if elem is not None and not isinstance(elem, bool):
+            try:
+                elem = int(elem)
+            except (TypeError, ValueError):
+                elem = None
+            if elem is not None and elem >= 0:
+                return {"type": "click", "element": elem, "button": button, "thought": thought}
         rx = _as_float(pick("rx", "x", "rel_x"))
         ry = _as_float(pick("ry", "y", "rel_y"))
         point = pick("point", "coordinates", "position", "coord")
@@ -3304,13 +3558,6 @@ def _normalize_action(obj, img_w=0, img_h=0):
                 rx = rx / float(img_w)
             if ry > 1.5:
                 ry = ry / float(img_h)
-        button = str(pick("button") or "left").lower()
-        if kind == "double_click":
-            button = "double"
-        elif kind == "right_click":
-            button = "right"
-        if button not in ("left", "right", "double"):
-            button = "left"
         return {
             "type": "click",
             "rx": round(min(1.0, max(0.0, rx)), 4),
@@ -3352,6 +3599,8 @@ def _action_label(act):
         return _short(act, 40)
     kind = act.get("type") or act.get("action") or "?"
     if kind == "click":
+        if act.get("element") is not None and act.get("rx") is None:
+            return "click element [{}] ({})".format(act.get("element"), act.get("button") or "left")
         return "click {},{} ({})".format(act.get("rx"), act.get("ry"), act.get("button"))
     if kind == "type":
         return "type '{}'".format(_short(act.get("text"), 40))
@@ -3366,6 +3615,62 @@ def _action_label(act):
     if kind == "done":
         return "done"
     return _short(kind, 40)
+
+
+def _actions_label(acts):
+    """배치 액션을 한 줄로(클폰·로그·히스토리 공통)."""
+    if not isinstance(acts, list) or not acts:
+        return ""
+    return " → ".join(_action_label(a) for a in acts[:AI_BATCH_MAX])
+
+
+def _normalize_actions(obj, img_w=0, img_h=0):
+    """모델 답변(단일 액션 또는 actions 배열)을 실행할 액션 목록으로. 최대 AI_BATCH_MAX 개."""
+    if not isinstance(obj, dict):
+        return []
+    raw = obj.get("actions")
+    if isinstance(raw, dict):
+        raw = [raw]
+    if not isinstance(raw, list) or not raw:
+        one = _normalize_action(obj, img_w, img_h)
+        return [one] if one else []
+    acts = []
+    for item in raw[:AI_BATCH_MAX]:
+        if not isinstance(item, dict):
+            continue
+        merged = dict(item)
+        if not merged.get("thought"):
+            merged["thought"] = obj.get("thought")
+        act = _normalize_action(merged, img_w, img_h)
+        if act:
+            acts.append(act)
+        if act and act.get("type") == "done":
+            break
+    return acts
+
+
+def _normalize_plan(value):
+    """모델이 준 계획을 짧은 문자열 목록으로(최대 6개)."""
+    items = value
+    if isinstance(items, str):
+        items = [ln for ln in items.splitlines() if ln.strip()]
+    if not isinstance(items, list):
+        return []
+    out = []
+    for it in items:
+        if isinstance(it, dict):
+            text = it.get("step") or it.get("text") or it.get("title") or it.get("task") or ""
+            status = str(it.get("status") or "").strip().lower()
+            done = bool(it.get("done")) or status in ("done", "completed", "complete", "finished")
+            text = ("[x] " if done else "") + str(text)
+        else:
+            text = str(it)
+        text = _short(text, 120)
+        if text:
+            out.append(text)
+        if len(out) >= 6:
+            break
+    return out
 
 
 def _action_signature(act):
@@ -3412,40 +3717,485 @@ def _repeat_streak(history):
     return count, last
 
 
-def _history_text(history):
+def _history_text(history, limit=AI_HISTORY_MAX):
+    """구조화 히스토리: 스텝·액션·결과·화면 변화·생각을 한 줄씩.
+
+    예전처럼 결과 120자·생각 80자로 잘라 버리지 않고, 최근 스텝을 더 길게 넘긴다.
+    """
     rows = []
-    for item in (history or [])[-10:]:
-        if not isinstance(item, dict):
-            continue
-        rows.append(
-            "- {} -> {} | thought: {}".format(
-                _action_label(item.get("action")),
-                _short(item.get("result"), 120) or "(결과 없음)",
-                _short(item.get("thought"), 80),
-            )
-        )
+    items = [h for h in (history or []) if isinstance(h, dict)][-limit:]
+    for item in items:
+        acts = item.get("actions")
+        if isinstance(acts, list) and acts:
+            label = _actions_label(acts)
+        else:
+            label = _action_label(item.get("action")) or _short(item.get("label"), 80) or "?"
+        result = _short(item.get("result"), 300) or "(결과 없음)"
+        line = "step {}: {} → {}".format(item.get("step") or "?", label, result)
+        changed = item.get("changed")
+        if changed is True:
+            line += " · 화면 바뀜"
+        elif changed is False:
+            line += " · 화면 그대로"
+        think = _short(item.get("think") or item.get("thought"), 400)
+        if think:
+            line += " · 생각: " + think
+        rows.append("- " + line)
     return "\n".join(rows)
 
 
-def _settled_frame(mode="turbo", max_wait=1.6, quiet=0.14):
-    """화면이 멈출 때까지 잠깐 기다렸다가 한 장. 로딩 중 화면을 보고 판단하지 않게 한다."""
-    data, w, h, digest, name = grab_frame(mode)
+def _plan_text(plan):
+    """계획 상태를 프롬프트에 넣는다. 없으면 짧은 계획을 세우라고 알려 준다."""
+    items = [str(x).strip() for x in (plan or []) if str(x).strip()][:6]
+    if not items:
+        return "Plan: (아직 없음. 이제 3~5단계로 나누어 plan 필드로 돌려주고, 매 스텝 진행 상황을 [x] 로 갱신해 주세요.)"
+    return "Plan (매 스텝 그대로 복사하고 끝난 항목은 [x] 로 바꿔 주세요):\n" + "\n".join("- " + it for it in items)
+
+
+# --------------------------------------------------- UI Automation 요소 목록
+# 현재 창의 컨트롤(이름·종류·번호·중심 좌표)을 글자로 꺼내 모델에게 같이 준다.
+# 좌표만 주던 때의 "엄뚱한 곳 클릭"을 줄이고, 실패하면 기존 좌표 클릭으로 내려간다.
+UIA_LIMIT = 70
+UIA_TTL_FAST = 0.25   # uiautomation 패키지는 빠르므로 거의 매 스텝 새로 읽는다
+UIA_TTL_SLOW = 1.5    # PowerShell 경유는 느리므로 같은 창이면 잠깐 재사용
+UIA_PS_TIMEOUT = 4.0
+UIA_PS_FILE = os.path.join(tempfile.gettempdir(), "pc-agent-uia.ps1")
+UIA_SKIP_TYPES = {"Pane", "Group", "Custom", "ScrollBar", "Thumb", "TitleBar", "Image"}
+UIA_CACHE = {"at": 0.0, "hwnd": 0, "items": [], "engine": "", "error": "", "ms": 0.0}
+UIA_FAIL = {"count": 0, "hwnd": 0, "off_until": 0.0}  # 연속 실패하면 잠시 끄기
+_UIA_LOCK = threading.Lock()
+
+UIA_PS_SCRIPT = r'''
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName UIAutomationClient
+Add-Type -AssemblyName UIAutomationTypes
+$sig = '[DllImport("user32.dll")] public static extern System.IntPtr GetForegroundWindow();'
+$u32 = Add-Type -MemberDefinition $sig -Name U32 -Namespace Pca -PassThru
+$h = $u32::GetForegroundWindow()
+$limit = 70
+if ($env:PCA_UIA_LIMIT) { $limit = [int]$env:PCA_UIA_LIMIT }
+$out = New-Object System.Collections.ArrayList
+if ($h -ne [IntPtr]::Zero) {
+  $root = [System.Windows.Automation.AutomationElement]::FromHandle($h)
+  if ($root -ne $null) {
+    $walker = [System.Windows.Automation.TreeWalker]::ControlViewWalker
+    $queue = New-Object System.Collections.Queue
+    $queue.Enqueue(@($root, 0))
+    while (($queue.Count -gt 0) -and ($out.Count -lt $limit)) {
+      $pair = $queue.Dequeue()
+      $el = $pair[0]
+      $depth = $pair[1]
+      try {
+        $c = $el.Current
+        $r = $c.BoundingRectangle
+        if (($r.Width -gt 0) -and ($r.Height -gt 0) -and (-not $c.IsOffscreen)) {
+          $name = $c.Name
+          if ($name.Length -gt 80) { $name = $name.Substring(0, 80) }
+          [void]$out.Add([pscustomobject]@{
+            t = ($c.ControlType.ProgrammaticName -replace 'ControlType\.', '')
+            n = $name
+            a = $c.AutomationId
+            l = [int]$r.Left; p = [int]$r.Top; w = [int]$r.Width; h = [int]$r.Height
+            e = [bool]$c.IsEnabled
+            d = $depth
+          })
+        }
+      } catch { }
+      if ($depth -lt 6) {
+        try {
+          $child = $walker.GetFirstChild($el)
+          while ($child -ne $null) {
+            $queue.Enqueue(@($child, $depth + 1))
+            $child = $walker.GetNextSibling($child)
+          }
+        } catch { }
+      }
+    }
+  }
+}
+if ($out.Count -gt 0) { $out | ConvertTo-Json -Compress -Depth 4 }
+'''
+
+
+def _uia_norm(raw, limit=UIA_LIMIT):
+    """uiautomation 패키지·PowerShell 이 준 원본 항목을 공통 형태로 바꾸고 번호를 붙인다."""
+    items = []
+    for row in raw or []:
+        if not isinstance(row, dict):
+            continue
+        try:
+            left = int(row.get("l") if row.get("l") is not None else (row.get("left") or 0))
+            top = int(row.get("p") if row.get("p") is not None else (row.get("top") or 0))
+            width = int(row.get("w") if row.get("w") is not None else (row.get("width") or 0))
+            height = int(row.get("h") if row.get("h") is not None else (row.get("height") or 0))
+        except (TypeError, ValueError):
+            continue
+        if width <= 0 or height <= 0:
+            continue
+        kind = str(row.get("t") or row.get("type") or "").replace("Control", "").strip() or "Element"
+        name = _short(row.get("n") if row.get("n") is not None else row.get("name"), 70)
+        if not name and kind in UIA_SKIP_TYPES:
+            continue
+        items.append(
+            {
+                "type": kind,
+                "name": name,
+                "auto": _short(row.get("a") if row.get("a") is not None else row.get("auto"), 60),
+                "rect": (left, top, left + width, top + height),
+                "enabled": bool(row.get("e", row.get("enabled", True))),
+                "depth": int(row.get("d") or row.get("depth") or 0),
+            }
+        )
+        if len(items) >= limit:
+            break
+    for i, it in enumerate(items):
+        it["i"] = i
+    return items
+
+
+def _uia_via_python(hwnd, limit):
+    import uiautomation as auto  # type: ignore
+
+    root = auto.ControlFromHandle(int(hwnd))
+    if root is None:
+        return []
+    rows = []
+    queue = [(root, 0)]
+    while queue and len(rows) < limit:
+        ctrl, depth = queue.pop(0)
+        try:
+            rect = ctrl.BoundingRectangle
+            box = (int(rect.left), int(rect.top), int(rect.right - rect.left), int(rect.bottom - rect.top))
+        except Exception:
+            box = (0, 0, 0, 0)
+        try:
+            kind = str(getattr(ctrl, "ControlTypeName", "") or "").replace("Control", "")
+            name = str(getattr(ctrl, "Name", "") or "")[:80]
+            auto_id = str(getattr(ctrl, "AutomationId", "") or "")[:60]
+            enabled = bool(getattr(ctrl, "IsEnabled", True))
+        except Exception:
+            kind, name, auto_id, enabled = "", "", "", True
+        rows.append({"t": kind, "n": name, "a": auto_id, "l": box[0], "p": box[1],
+                     "w": box[2], "h": box[3], "e": enabled, "d": depth})
+        if depth >= 6:
+            continue
+        try:
+            for child in ctrl.GetChildren() or []:
+                queue.append((child, depth + 1))
+        except Exception:
+            pass
+    return rows
+
+
+def _uia_via_powershell(limit):
+    if os.name != "nt":
+        return []
+    try:
+        with open(UIA_PS_FILE, "w", encoding="utf-8") as fh:
+            fh.write(UIA_PS_SCRIPT)
+    except OSError:
+        pass
+    env = dict(os.environ)
+    env["PCA_UIA_LIMIT"] = str(int(limit))
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    proc = subprocess.run(
+        ["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", UIA_PS_FILE],
+        capture_output=True, text=True, timeout=UIA_PS_TIMEOUT, env=env, creationflags=flags,
+    )
+    out = (proc.stdout or "").strip()
+    if not out:
+        return []
+    data = json.loads(out)
+    if isinstance(data, dict):
+        data = [data]
+    return data if isinstance(data, list) else []
+
+
+def _uia_via_powershell(limit):
+    if os.name != "nt":
+        return []
+    try:
+        with open(UIA_PS_FILE, "w", encoding="utf-8") as fh:
+            fh.write(UIA_PS_SCRIPT)
+    except OSError:
+        pass
+    env = dict(os.environ)
+    env["PCA_UIA_LIMIT"] = str(int(limit))
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    last_exc = None
+    for exe in ("powershell", "pwsh"):
+        try:
+            proc = subprocess.run(
+                [exe, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", UIA_PS_FILE],
+                capture_output=True, text=True, timeout=UIA_PS_TIMEOUT, env=env, creationflags=flags,
+            )
+        except FileNotFoundError as exc:
+            last_exc = exc
+            continue
+        out = (proc.stdout or "").strip()
+        if not out:
+            return []
+        data = json.loads(out)
+        if isinstance(data, dict):
+            data = [data]
+        return data if isinstance(data, list) else []
+    if last_exc is not None:
+        raise last_exc
+    return []
+
+
+def uia_elements(hwnd=None, limit=UIA_LIMIT):
+    """활성 창의 UIA 요소 목록. 어떤 엔진이든 실패하면 빈 목록(좌표 클릭으로 계속)."""
+    if os.name != "nt":
+        return [], {"engine": "none", "error": "Windows 아님", "ms": 0.0}
+    hwnd = int(hwnd or _foreground_hwnd() or 0)
+    if not hwnd:
+        return [], {"engine": "none", "error": "활성 창 없음", "ms": 0.0}
+    now = time.monotonic()
+    # 계속 실패하는 환경(게임·캔버스·보안 앱)에서 매 스텝 시간을 버리지 않도록 잠시 꺼 둔다.
+    if now < UIA_FAIL["off_until"] and (not UIA_FAIL["hwnd"] or UIA_FAIL["hwnd"] == hwnd):
+        return [], {"engine": "off", "error": "UI 요소 읽기를 잠시 껐습니다", "ms": 0.0}
+    with _UIA_LOCK:
+        cached = UIA_CACHE
+        if cached["items"] and cached["hwnd"] == hwnd:
+            ttl = UIA_TTL_FAST if cached["engine"] == "uiautomation" else UIA_TTL_SLOW
+            if now - cached["at"] < ttl:
+                return list(cached["items"]), {"engine": cached["engine"], "error": cached["error"], "ms": 0.0, "cached": True}
+    t0 = time.monotonic()
+    items, engine, error = [], "", ""
+    try:
+        items = _uia_norm(_uia_via_python(hwnd, limit), limit)
+        engine = "uiautomation"
+    except Exception as exc:
+        error = "{}: {}".format(type(exc).__name__, str(exc)[:120])
+    if not items:
+        try:
+            items = _uia_norm(_uia_via_powershell(limit), limit)
+            if items:
+                engine = "powershell"
+                error = ""
+        except Exception as exc:
+            error = (error + " / " if error else "") + "{}: {}".format(type(exc).__name__, str(exc)[:120])
+    ms = round((time.monotonic() - t0) * 1000.0, 1)
+    if items:
+        UIA_FAIL.update(count=0, hwnd=0, off_until=0.0)
+    else:
+        UIA_FAIL["count"] += 1
+        UIA_FAIL["hwnd"] = hwnd
+        if UIA_FAIL["count"] >= 2:
+            UIA_FAIL["off_until"] = time.monotonic() + 120.0
+    with _UIA_LOCK:
+        UIA_CACHE.update(at=time.monotonic(), hwnd=hwnd, items=items, engine=engine or "none", error=error, ms=ms)
+    return items, {"engine": engine or "none", "error": error, "ms": ms}
+
+
+def uia_prompt_lines(items, target=None, limit=60):
+    """UIA 요소를 모델이 읽을 수 있는 줄로. 좌표는 캡처한 모니터 기준 비율(rx, ry)."""
+    mon = _as_monitor(target) or capture_target()
+    left = int(mon.get("left") or 0)
+    top = int(mon.get("top") or 0)
+    width = int(mon.get("width") or 1)
+    height = int(mon.get("height") or 1)
+    lines = []
+    for it in items or []:
+        rect = it.get("rect") or (0, 0, 0, 0)
+        if rect[2] <= left or rect[0] >= left + width or rect[3] <= top or rect[1] >= top + height:
+            continue  # 다른 모니터의 창
+        cx = (rect[0] + rect[2]) / 2.0
+        cy = (rect[1] + rect[3]) / 2.0
+        rx = min(1.0, max(0.0, (cx - left) / max(1, width - 1)))
+        ry = min(1.0, max(0.0, (cy - top) / max(1, height - 1)))
+        line = '[{}] {}'.format(it.get("i"), it.get("type") or "Element")
+        name = it.get("name") or ""
+        if name:
+            line += ' "{}"'.format(name)
+        line += " at {:.3f},{:.3f}".format(rx, ry)
+        if it.get("enabled") is False:
+            line += " (disabled)"
+        lines.append(line)
+        if len(lines) >= limit:
+            break
+    return lines
+
+
+def uia_find(items, index):
+    """번호로 요소를 찾는다(없으면 None)."""
+    try:
+        index = int(index)
+    except (TypeError, ValueError):
+        return None
+    for it in items or []:
+        if it.get("i") == index:
+            return it
+    return None
+
+
+# ------------------------------------------------------------- 화면 안정화
+def _thumb_bytes(img, width=SETTLE_THUMB_WIDTH):
+    """화면 변화 감지용 저해상도 썸네일 픽셀 바이트(JPEG 인코딩 없이)."""
+    from PIL import Image
+
+    if width < 64:
+        width = 64
+    if img.width <= width:
+        return img.tobytes()
+    height = max(1, round(img.height * width / img.width))
+    return img.resize((width, height), Image.BILINEAR).tobytes()
+
+
+def probe_digest(monitor=None):
+    """320px 썸네일 해시 하나. 안정화 감지에만 쓰는 싼 캡처(리사이즈·JPEG 없음)."""
+    from PIL import Image
+
+    mon = _as_monitor(monitor) or capture_target()
+    with _AI_CAPTURE_LOCK:
+        sct = _mss_sct()
+        shot = sct.grab(mon)
+    img = Image.frombytes("RGB", shot.size, shot.bgra, "raw", "BGRX")
+    return hashlib.sha1(_thumb_bytes(img)).hexdigest()
+
+
+def ai_frame(monitor=None):
+    """AI 판단용 고화질 캡처 한 장(폰 미리보기 turbo 와 별개 설정)."""
+    cap = int(AI_CAPTURE["max"])
+    try:
+        with _AI_CAPTURE_LOCK:
+            data, w, h = grab_jpeg(AI_CAPTURE["quality"], AI_CAPTURE["width"], cursor=False,
+                                   max_bytes=cap, monitor=monitor)
+        CAPTURE["error"] = ""
+    except Exception as exc:
+        CAPTURE["error"] = "{}: {}".format(type(exc).__name__, str(exc)[:150])
+        try:
+            _mss_sct(reset=True)
+        except Exception:
+            pass
+        data, w, h = placeholder_jpeg(text=CAPTURE["error"])
+    return data, w, h, hashlib.sha1(data).hexdigest()[:16]
+
+
+def _settled_frame(max_wait=1.6, quiet=0.14, monitor=None):
+    """화면이 멈출 때까지 320px 썸네일 해시로 지켜보다가, 안정되면 전체 캡처를 **한 번만** 한다.
+
+    예전에는 settle 구간에서 매번 전체 리사이즈·JPEG 인코딩을 했지만,
+    이제는 싼 썸네일 해시로만 변화를 보고 마지막에 한 장만 만든다.
+    반환: (jpeg, w, h, hash, probes)
+    """
+    probes = 0
+    try:
+        digest = probe_digest(monitor)
+        probes += 1
+    except Exception as exc:
+        CAPTURE["error"] = "{}: {}".format(type(exc).__name__, str(exc)[:150])
+        data, w, h, nhash = ai_frame(monitor)
+        return data, w, h, nhash, probes
     deadline = time.monotonic() + max_wait
     step = quiet
     while time.monotonic() < deadline:
         time.sleep(step)
-        nd, nw, nh, ndigest, nname = grab_frame(mode)
+        try:
+            ndigest = probe_digest(monitor)
+            probes += 1
+        except Exception:
+            break
         if ndigest == digest:
-            return nd, nw, nh, ndigest, nname
-        data, w, h, digest, name = nd, nw, nh, ndigest, nname
+            break
+        digest = ndigest
         step = min(0.3, step * 1.3)
-    return data, w, h, digest, name
+    data, w, h, nhash = ai_frame(monitor)
+    return data, w, h, nhash, probes
+
+
+# 액션 뒤에 다음 액션이 먹히도록 잠깐 쉬는 시간(배치 실행용).
+AI_ACTION_PAUSE = {"click": 0.12, "type": 0.10, "hotkey": 0.08, "scroll": 0.05, "exec": 0.0, "wait": 0.0}
+
+
+def _ai_chat(cfg, model, messages, timeout=45.0, max_tokens=1600):
+    """모델 한 번 호출 → {text, ms, usage, model, finish}. 오류는 RuntimeError."""
+    payload = {
+        "model": model,
+        "messages": messages,
+        "temperature": 0.1,
+        "max_tokens": max_tokens,
+    }
+    t0 = time.monotonic()
+    resp = _http_json(
+        cfg["url"], payload=payload,
+        headers={"Authorization": "Bearer " + cfg["key"]}, timeout=timeout,
+    )
+    ms = round((time.monotonic() - t0) * 1000.0, 1)
+    if not isinstance(resp, dict):
+        raise RuntimeError("AI 응답을 해석하지 못했습니다.")
+    if resp.get("error"):
+        err = resp.get("error")
+        if isinstance(err, dict):
+            err = err.get("message") or err.get("code")
+        raise RuntimeError("AI 호출 실패: " + _short(err, 160))
+    content, finish = "", ""
+    try:
+        choice = (resp.get("choices") or [{}])[0]
+        content = (choice.get("message") or {}).get("content") or ""
+        finish = str(choice.get("finish_reason") or "")
+    except (AttributeError, IndexError, TypeError):
+        content, finish = "", ""
+    if isinstance(content, list):
+        content = "".join(part.get("text", "") for part in content if isinstance(part, dict))
+    return {
+        "text": str(content or ""),
+        "ms": ms,
+        "usage": resp.get("usage") or {},
+        "model": resp.get("model") or model,
+        "finish": finish,
+    }
+
+
+def _shot_payload():
+    """디버그용(요청 시에만) 폰 미리보기 크기의 화면 한 장."""
+    try:
+        data, w, h, _digest, _name = grab_frame("turbo")
+        return {
+            "image_b64": base64.b64encode(data).decode("ascii"),
+            "shot_w": w, "shot_h": h, "shot_bytes": len(data),
+        }
+    except Exception as exc:
+        return {"shot_error": str(exc)[:160]}
+
+
+def _resolve_element_click(act, elements, target):
+    """{type:click, element:N} 을 그 컨트롤 중심의 비율 좌표 클릭으로 바꾼다(없으면 None)."""
+    item = uia_find(elements, act.get("element"))
+    if not item:
+        return None
+    rect = item.get("rect") or (0, 0, 0, 0)
+    mon = _as_monitor(target) or capture_target()
+    left = int(mon.get("left") or 0)
+    top = int(mon.get("top") or 0)
+    width = int(mon.get("width") or 1)
+    height = int(mon.get("height") or 1)
+    cx = (rect[0] + rect[2]) / 2.0
+    cy = (rect[1] + rect[3]) / 2.0
+    out = dict(act)
+    out["rx"] = round(min(1.0, max(0.0, (cx - left) / max(1, width - 1))), 4)
+    out["ry"] = round(min(1.0, max(0.0, (cy - top) / max(1, height - 1))), 4)
+    out["element_name"] = item.get("name") or ""
+    out["element_type"] = item.get("type") or ""
+    return out
+
+
+def _unknown_elements(acts, elements):
+    """목록에 없는 요소 번호를 가리키는 액션들."""
+    missing = []
+    for act in acts or []:
+        if act.get("type") == "click" and act.get("element") is not None:
+            if uia_find(elements, act.get("element")) is None:
+                missing.append(act.get("element"))
+    return missing
 
 
 def ai_step(body):
-    """AI 자동 조작 한 스텝: 화면 → CheaperInference 판단 → PC 실행 → 새 화면.
+    """AI 자동 조작 한 스텝: 화면(+UI 요소) → 판단 → 실행(최대 3개) → 새 화면.
 
     스텝 제한은 없다. 사용자가 '중지'하거나 AI가 done 을 줄 때까지 클라이언트가 계속 부른다.
+    응답에 화면(base64)은 기본으로 싣지 않는다(터널 왕복 축소). body.shot=true 일 때만 담는다.
     """
     t0 = time.monotonic()
     goal = str(body.get("goal") or "").strip()
@@ -3466,10 +4216,24 @@ def ai_step(body):
     steering_lines = [str(x).strip()[:300] for x in steering if str(x).strip()][-4:]
     resumed = bool(body.get("resumed"))
     perm = str(body.get("permission") or "full-access").strip()
+    since = str(body.get("since") or "").strip()
+    want_shot = bool(body.get("shot"))
+    plan = _normalize_plan(body.get("plan"))
 
-    img, img_w, img_h, _digest, _mode = _settled_frame("turbo")
+    # 캡처 기준 모니터는 활성 창이 있는 모니터(듀얼 모니터 오클릭 방지). 클릭도 같은 기준으로.
+    target = capture_target()
+    img, img_w, img_h, before_hash, probes = _settled_frame(monitor=target)
+    settle_ms = round((time.monotonic() - t0) * 1000.0, 1)
     data_url = "data:image/jpeg;base64," + base64.b64encode(img).decode("ascii")
+
+    hwnd = _foreground_hwnd()
+    elements, uia_info = uia_elements(hwnd)
+    element_lines = uia_prompt_lines(elements, target)
+    win = active_window()
+
     user_text = "Goal: {}\nStep {} (no step limit — keep going until done).\n".format(goal, step)
+    if win.get("title"):
+        user_text += "Foreground window: \"{}\" ({})\n".format(_short(win.get("title"), 120), win.get("proc") or "?")
     if perm == "full-access":
         user_text += "Permission mode: full-access (execute clicks, typing, shortcuts, and exec commands freely without stopping for confirmation).\n"
     if resumed:
@@ -3481,8 +4245,17 @@ def ai_step(body):
         user_text += "사용자 추가 지시 (typed while paused; these come first where they conflict with the goal):\n"
         for line in steering_lines:
             user_text += "- {}\n".format(line)
+    user_text += _plan_text(plan) + "\n"
     hist = _history_text(history)
-    user_text += ("Previous steps:\n" + hist + "\n") if hist else "No previous steps yet.\n"
+    user_text += ("Previous steps (newest last):\n" + hist + "\n") if hist else "No previous steps yet.\n"
+    if element_lines:
+        user_text += (
+            "UI elements of the foreground window (click by number: {\"action\":\"click\",\"element\":N}; "
+            "rx,ry are its center as screenshot fractions):\n"
+        )
+        user_text += "\n".join(element_lines) + "\n"
+    else:
+        user_text += "UI elements: (not available this step — click with rx, ry from the screenshot.)\n"
     streak, streak_sig = _repeat_streak(history)
     if streak >= 3:
         user_text += (
@@ -3491,102 +4264,200 @@ def ai_step(body):
             "changed in the way you wanted.\n".format(_short(streak_sig, 60), streak)
         )
     if img_w and img_h:
-        user_text += "Screenshot size: {}x{} px.\n".format(img_w, img_h)
+        user_text += "Screenshot size: {}x{} px (rx, ry are fractions of this).\n".format(img_w, img_h)
     user_text += "Reply with the single next JSON action only."
 
-    payload = {
-        "model": model,
-        "messages": [
-            {"role": "system", "content": AI_SYSTEM_PROMPT},
-            {
-                "role": "user",
-                "content": [
-                    {"type": "text", "text": user_text},
-                    {"type": "image_url", "image_url": {"url": data_url}},
-                ],
-            },
-        ],
-        "temperature": 0.1,
-        "max_tokens": 1200,
-    }
-    ai_t0 = time.monotonic()
-    resp = _http_json(
-        cfg["url"], payload=payload,
-        headers={"Authorization": "Bearer " + cfg["key"]}, timeout=45,
-    )
-    ai_elapsed = round(time.monotonic() - ai_t0, 2)
-    if not isinstance(resp, dict):
-        raise RuntimeError("AI 응답을 해석하지 못했습니다.")
-    if resp.get("error"):
-        err = resp.get("error")
-        if isinstance(err, dict):
-            err = err.get("message") or err.get("code")
-        raise RuntimeError("AI 호출 실패: " + _short(err, 160))
-    try:
-        choice = (resp.get("choices") or [{}])[0]
-        msg_obj = choice.get("message") or {}
-        content = msg_obj.get("content") or ""
-    except (AttributeError, IndexError, TypeError):
-        content = ""
-    if isinstance(content, list):
-        content = "".join(part.get("text", "") for part in content if isinstance(part, dict))
+    messages = [
+        {"role": "system", "content": AI_SYSTEM_PROMPT},
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": user_text},
+                {"type": "image_url", "image_url": {"url": data_url}},
+            ],
+        },
+    ]
+
+    reply = _ai_chat(cfg, model, messages)
+    content = reply["text"]
+    think, _body_text = _split_think(content)
     parsed = _extract_json(content)
-    act = _normalize_action(parsed, img_w, img_h) if parsed else None
-    if not act:
-        clean_txt = re.sub(r"<think>[\s\S]*?</think>", "", str(content or ""), flags=re.IGNORECASE).strip()
-        if clean_txt:
-            act = {"type": "done", "thought": "답변 완료", "message": _short(clean_txt, 500)}
-        else:
-            return {
-                "ok": False,
-                "error": "AI 응답이 비어 있습니다. 다른 모델로 바꾸거나 다시 시도해 주세요.",
-                "raw": _short(content, 300),
-                "model": resp.get("model") or model,
-                "ai_elapsed": ai_elapsed,
-                "retry": False,
-                "step": step,
-                "repeat_streak": streak,
-            }
-    if act["type"] == "done":
-        nd, nw, nh, nhash, _m = _settled_frame("turbo")
+    acts = _normalize_actions(parsed, img_w, img_h) if parsed else []
+    new_plan = _normalize_plan(parsed.get("plan")) if isinstance(parsed, dict) else []
+    if new_plan:
+        plan = new_plan
+    if not think and isinstance(parsed, dict):
+        think = _short(parsed.get("think"), 900)
+
+    # 한 번 더 물어보는 재시도: JSON 이 깨졌거나 목록에 없는 요소 번호를 골랐을 때.
+    feedback = ""
+    if not acts:
+        feedback = (
+            "Your reply could not be used: no valid JSON action was found"
+            + (" (it looks cut off)." if reply.get("finish") == "length" else ".")
+            + " Reply with ONE compact JSON object only, nothing else."
+        )
+    else:
+        missing = _unknown_elements(acts, elements)
+        if missing:
+            feedback = (
+                "Element number {} is not in the UI elements list. Use a number from the list "
+                "or rx, ry coordinates instead. Reply with ONE compact JSON object only."
+            ).format(missing[0])
+    retried = False
+    if feedback and cfg.get("url"):
+        retried = True
+        retry_msgs = list(messages) + [
+            {"role": "assistant", "content": content or "(empty)"},
+            {"role": "user", "content": feedback},
+        ]
+        try:
+            reply2 = _ai_chat(cfg, model, retry_msgs, timeout=40.0, max_tokens=1600)
+            content2 = reply2["text"]
+            parsed2 = _extract_json(content2)
+            acts2 = _normalize_actions(parsed2, img_w, img_h) if parsed2 else []
+            if acts2 and not _unknown_elements(acts2, elements):
+                acts = acts2
+                content = content2
+                parsed = parsed2
+                reply["ms"] = round(reply["ms"] + reply2["ms"], 1)
+                reply["usage"] = reply2.get("usage") or reply.get("usage")
+                reply["finish"] = reply2.get("finish") or reply.get("finish")
+                think2, _b2 = _split_think(content2)
+                if think2:
+                    think = think2
+                elif isinstance(parsed2, dict):
+                    think = _short(parsed2.get("think"), 900) or think
+                plan2 = _normalize_plan(parsed2.get("plan")) if isinstance(parsed2, dict) else []
+                if plan2:
+                    plan = plan2
+        except Exception as exc:
+            log("[ai] 재시도 실패:", exc)
+    if not acts:
+        raw_preview = _short(content, 300)
         return {
-            "ok": True, "done": True, "thought": act.get("thought") or "",
-            "action": act, "message": act.get("message") or "완료했어요.",
-            "image_b64": base64.b64encode(nd).decode("ascii"), "w": nw, "h": nh, "hash": nhash,
-            "model": resp.get("model") or model, "ai_elapsed": ai_elapsed,
-            "elapsed": round(time.monotonic() - t0, 2), "step": step,
-            "repeat_streak": streak,
+            "ok": False,
+            "error": "AI 응답에서 실행할 액션을 읽지 못했습니다." + (" (다시 시도)" if not retried else ""),
+            "raw": raw_preview,
+            # 형식 오류는 런을 죽이지 않고 새 화면으로 몇 번 더 시도하게 둔다(클라이언트가 3회까지).
+            "retry": True,
+            "think": think,
+            "plan": plan,
+            "model": reply.get("model") or model,
+            "ai_elapsed": round(reply["ms"] / 1000.0, 2),
+            "elapsed": round(time.monotonic() - t0, 2),
+            "step": step,
+            "hash": before_hash,
+            "w": img_w, "h": img_h,
+            "uia": {"engine": uia_info.get("engine"), "count": len(elements), "error": uia_info.get("error")},
+            "timings": {"settle_ms": settle_ms, "uia_ms": uia_info.get("ms"), "ai_ms": reply["ms"], "probes": probes},
         }
-    if act["type"] == "wait":
-        # 로딩 대기: 화면이 멈출 때까지 기다린 새 화면을 그대로 돌려준다(실행 결과 없음).
-        time.sleep(min(6.0, max(0.3, float(act.get("seconds") or 1.5))))
-        nd, nw, nh, nhash, _m = _settled_frame("turbo")
-        return {
-            "ok": True, "done": False, "thought": act.get("thought") or "",
-            "action": act, "exec_result": {"ok": True, "waited": act.get("seconds")},
-            "image_b64": base64.b64encode(nd).decode("ascii"), "w": nw, "h": nh, "hash": nhash,
-            "model": resp.get("model") or model, "ai_elapsed": ai_elapsed,
-            "elapsed": round(time.monotonic() - t0, 2), "step": step,
-            "repeat_streak": streak,
-        }
-    try:
-        exec_result = perform_action(act)
-        ok = bool(exec_result.get("ok", True))
-        err = exec_result.get("error") if not ok else None
-    except Exception as exc:
-        exec_result = {"ok": False, "error": str(exc)[:200]}
-        ok = False
-        err = str(exc)[:200]
-    nd, nw, nh, nhash, _m = _settled_frame("turbo")
-    return {
-        "ok": ok, "done": False, "thought": act.get("thought") or "",
-        "action": act, "exec_result": exec_result, "error": err,
-        "image_b64": base64.b64encode(nd).decode("ascii"), "w": nw, "h": nh, "hash": nhash,
-        "model": resp.get("model") or model, "ai_elapsed": ai_elapsed,
-        "tokens": (resp.get("usage") or {}).get("total_tokens"),
-        "elapsed": round(time.monotonic() - t0, 2), "step": step,
+
+    thought = _short(acts[0].get("thought") if acts else "", 200)
+    if not thought and think:
+        thought = _short(think, 200)
+
+    # ---- 실행 (최대 3개 연속). 실패하면 거기서 멈추고 결과를 남긴다.
+    detail = []
+    exec_ms = 0.0
+    done_act = None
+    ok_all = True
+    err = None
+    for i, act in enumerate(acts):
+        kind = act.get("type")
+        if kind == "done":
+            done_act = act
+            detail.append({"label": "done", "ok": True})
+            break
+        if kind == "wait":
+            wait_s = float(act.get("seconds") or 1.5)
+            time.sleep(min(6.0, max(0.3, wait_s)))
+            detail.append({"label": _action_label(act), "ok": True, "waited": wait_s})
+            continue
+        run_act = act
+        if kind == "click" and act.get("element") is not None:
+            run_act = _resolve_element_click(act, elements, target)
+            if run_act is None:
+                ok_all = False
+                err = "요소 번호 {} 를 찾지 못했습니다.".format(act.get("element"))
+                detail.append({"label": _action_label(act), "ok": False, "error": err})
+                break
+            # 해석된 좌표를 기록(다음 스텝 히스토리에 "무엇을 눌렀는지" 남기기 위해)
+            act["rx"] = run_act["rx"]
+            act["ry"] = run_act["ry"]
+            act["element_name"] = run_act.get("element_name") or ""
+        run_act = dict(run_act)
+        run_act["monitor"] = target  # 클릭·스크롤을 캡처한 모니터 기준으로
+        t_exec = time.monotonic()
+        try:
+            exec_result = perform_action(run_act)
+            ok = bool(exec_result.get("ok", True))
+            err_one = exec_result.get("error") if not ok else None
+        except Exception as exc:
+            exec_result = {"ok": False, "error": str(exc)[:220]}
+            ok = False
+            err_one = str(exc)[:220]
+        exec_ms += (time.monotonic() - t_exec) * 1000.0
+        detail.append({
+            "label": _action_label(act),
+            "ok": ok,
+            "error": err_one,
+            "result": {k: v for k, v in (exec_result or {}).items() if k in ("x", "y", "keys", "exit_code", "stdout", "stderr", "bg", "dy", "count", "method")},
+        })
+        if not ok:
+            ok_all = False
+            err = err_one
+            break
+        if i < len(acts) - 1 and kind in AI_ACTION_PAUSE:
+            time.sleep(AI_ACTION_PAUSE.get(kind, 0.08))
+
+    # done 이면 더 볼 것이 없으니 두 번째 캡처·대기를 건너뛴다(런 종료 스텝 시간 단축).
+    if done_act is not None and not want_shot:
+        after, aw, ah, after_hash, probes2 = img, img_w, img_h, before_hash, 0
+        settle2_ms = 0.0
+        changed = None
+    else:
+        settle2 = time.monotonic()
+        after, aw, ah, after_hash, probes2 = _settled_frame(monitor=target)
+        settle2_ms = round((time.monotonic() - settle2) * 1000.0, 1)
+        changed = (after_hash != before_hash) if before_hash else None
+
+    out = {
+        "ok": ok_all,
+        "done": bool(done_act),
+        "thought": thought,
+        "think": think,
+        "plan": plan,
+        "action": acts[0] if acts else None,
+        "actions": acts,
+        "detail": detail,
+        "exec_result": detail[-1].get("result") or {} if detail else {},
+        "error": err,
+        "changed": changed,
+        "hash": after_hash,
+        "w": aw, "h": ah,
+        "model": reply.get("model") or model,
+        "ai_elapsed": round(reply["ms"] / 1000.0, 2),
+        "tokens": (reply.get("usage") or {}).get("total_tokens"),
+        "elapsed": round(time.monotonic() - t0, 2),
+        "step": step,
         "repeat_streak": streak,
+        "uia": {"engine": uia_info.get("engine"), "count": len(elements), "error": uia_info.get("error")},
+        "timings": {
+            "settle_ms": settle_ms, "exec_ms": round(exec_ms, 1),
+            "settle_after_ms": settle2_ms, "uia_ms": uia_info.get("ms"),
+            "ai_ms": reply["ms"], "probes": probes + probes2,
+        },
     }
+    if done_act:
+        out["message"] = done_act.get("message") or "완료했어요."
+    if changed is False:
+        out["note"] = "화면이 그대로예요(액션이 화면을 바꾸지 않았어요)."
+    if since and since == after_hash:
+        out["unchanged"] = True
+    if want_shot:
+        out.update(_shot_payload())
+    return out
 
 
 # ------------------------------------------------------------------ HTTP

@@ -1998,7 +1998,6 @@
 
   $("btnType").addEventListener("click", function () { sendType(false); });
   $("btnTypeEnter").addEventListener("click", function () { sendEnterClear(); });
-  if ($("btnQuickEnter")) $("btnQuickEnter").addEventListener("click", function () { sendEnterClear(); });
   $("typeText").addEventListener("keydown", function (e) {
     if (e.key === "Enter" && !e.isComposing) { e.preventDefault(); sendType(true); }
   });
@@ -2316,13 +2315,24 @@
 
   function fmtAction(a) {
     if (!a) return "";
-    if (a.type === "click") return "click " + a.rx + "," + a.ry + " (" + (a.button || "left") + ")";
+    if (a.type === "click") {
+      var nm = a.element_name ? " " + String(a.element_name).slice(0, 20) : "";
+      var tag = (a.element != null) ? " [" + a.element + "]" : "";
+      return "click " + a.rx + "," + a.ry + tag + nm + " (" + (a.button || "left") + ")";
+    }
     if (a.type === "type") return "type '" + String(a.text || "") + "'" + (a.enter ? " +Enter" : "");
     if (a.type === "hotkey") return "hotkey " + (a.keys || []).join("+");
     if (a.type === "scroll") return "scroll " + a.dy;
     if (a.type === "exec") return "exec " + String(a.cmd || "");
+    if (a.type === "wait") return "wait " + (a.seconds || 1.5) + "s";
     if (a.type === "done") return "done";
     return String(a.type || "");
+  }
+
+  // 한 스텝에 여러 액션(최대 3개)을 묶었을 때의 표시
+  function fmtActions(list) {
+    if (!list || !list.length) return "";
+    return list.map(fmtAction).join(" → ");
   }
 
   var aiPerm = store.get("aiperm", "full-access");
@@ -2608,7 +2618,7 @@
     var model = resolveModel();
     S.model = model; store.set("model", model);
     var seedHistory = aiChatSeedHistory();
-    S.ai = { running: true, stop: false, step: 0, history: seedHistory, paused: false, steering: [], resumed: false, fails: 0 };
+    S.ai = { running: true, stop: false, step: 0, history: seedHistory, paused: false, steering: [], resumed: false, fails: 0, plan: [], lastHash: "", formatFails: 0 };
     aiLog.innerHTML = "";
     $("aiGoal").value = "";  // 보낸 지시는 바로 비워 다음 지시를 바로 칠 수 있게 한다.
     aiChatPush({ r: "me", t: goal });
@@ -2625,6 +2635,8 @@
     var isErr = false;
 
     // 스텝 제한 없음: 사용자가 중지하거나 AI가 done 을 줄 때까지 계속한다.
+    // 화면(base64)은 매 스텝 받지 않는다. 미리보기는 WebSocket 스트림이 계속 그리고,
+    // 히스토리·계획·화면 변화 여부는 글자로만 주고받아 터널 왕복을 줄인다.
     while (!S.ai.stop) {
       if (S.ai.paused) {
         aiBadge("일시정지", "warn");
@@ -2644,9 +2656,11 @@
       try {
         r = await api("/ai/step", {
           method: "POST",
-          timeout: 70000,
+          // 서버가 형식 오류일 때 한 번 더 물어볼 수 있어 넉넉히 잡는다(45s + 40s + 캡처/실행).
+          timeout: 110000,
           body: {
-            goal: goal, model: model, history: S.ai.history.slice(-10),
+            goal: goal, model: model, history: S.ai.history.slice(-24),
+            plan: S.ai.plan, since: S.ai.lastHash || "",
             step: step, steering: steering, resumed: resumed, permission: aiPerm
           }
         });
@@ -2657,9 +2671,25 @@
       if (S.ai.stop) break;
       if (!r || r.ok === false) {
         var msg = failMsg || (r && r.error) || "AI 스텝 실패";
-        aiAdd(step, (r && r.thought) || "", r && r.action ? fmtAction(r.action) : "", msg, "err");
-        S.ai.history.push({ action: { type: "failed" }, thought: "", result: "실패: " + msg });
-        if (/액션을 주지 않았|JSON/.test(msg)) { await sleep(300); continue; }
+        if (r && r.plan && r.plan.length) S.ai.plan = r.plan;
+        aiAdd(step, (r && r.thought) || "", (r && r.actions) ? fmtActions(r.actions) : ((r && r.action) ? fmtAction(r.action) : ""), msg, "err");
+        // 모델이 JSON 형식을 못 맞춘 경우: 런을 죽이지 않고 같은 화면에서 한 번 더 물어본다.
+        if (r && r.retry) {
+          S.ai.formatFails = (S.ai.formatFails || 0) + 1;
+          if (S.ai.formatFails <= 3) {
+            // 다음 스텝 프롬프트에 "형식이 틀렸다"를 남겨 같은 실수를 반복하지 않게 한다.
+            S.ai.history.push({
+              step: step, action: { type: "failed" }, label: "format",
+              result: "응답 형식 오류 — JSON 객체 하나만 답해야 함", changed: null
+            });
+            if (S.ai.history.length > 60) S.ai.history = S.ai.history.slice(-40);
+            aiStatus("응답 형식을 다시 요청하는 중 (" + S.ai.formatFails + "/3)");
+            await sleep(300);
+            continue;
+          }
+        }
+        S.ai.formatFails = 0;
+        S.ai.history.push({ step: step, action: { type: "failed" }, label: "failed", result: "실패: " + msg, changed: null });
         S.ai.fails += 1;
         if (S.ai.fails >= 4) { ended = msg; isErr = true; break; }
         aiStatus("잠깐 실패했어요 · 다시 시도 중 (" + S.ai.fails + "/4)");
@@ -2667,29 +2697,48 @@
         continue;
       }
       S.ai.fails = 0;
-      if (r.image_b64) applyB64(r.image_b64, r.w, r.h);
-      var label = fmtAction(r.action);
+      S.ai.formatFails = 0;
+      if (r.hash) S.ai.lastHash = r.hash;
+      if (r.plan && r.plan.length) S.ai.plan = r.plan;
+      if (r.image_b64) applyB64(r.image_b64, r.shot_w || r.w, r.shot_h || r.h);
+      var label = (r.actions && r.actions.length > 1) ? fmtActions(r.actions) : fmtAction(r.action);
       var resText = "";
-      if (r.action && r.action.type === "exec") {
+      if (r.detail && r.detail.length) {
+        var badD = null;
+        for (var di = 0; di < r.detail.length; di++) {
+          if (r.detail[di] && r.detail[di].ok === false) { badD = r.detail[di]; break; }
+        }
+        if (badD) resText = (badD.label || "동작") + " 실패" + (badD.error ? ": " + badD.error : "");
+      }
+      if (!resText && r.action && r.action.type === "exec") {
         var er = r.exec_result || {};
         resText = er.bg ? "백그라운드 실행" : "exit " + (er.exit_code == null ? "?" : er.exit_code);
         var out = er.stdout || er.stderr;
         if (out) resText += " · " + String(out).replace(/\s+/g, " ").slice(0, 100);
-      } else if (r.action && r.action.type === "wait") {
+      } else if (!resText && r.action && r.action.type === "wait") {
         resText = (r.action.seconds || 1.5) + "초 대기 · 화면이 멈출 때까지";
-      } else if (r.exec_result && r.exec_result.ok === false) {
-        resText = r.exec_result.error || "실행 실패";
       }
+      if (r.changed === false) resText += (resText ? " · " : "") + "화면 그대로";
       if (r.repeat_streak >= 3) resText += (resText ? " · " : "") + "같은 동작 " + r.repeat_streak + "번째라 다른 방법으로 바꿔요";
       aiAdd(step, r.thought, label, resText + (r.elapsed ? " · " + r.elapsed + "s" : ""), r.done ? "done" : "", r.image_b64);
       aiTrimLog();
-      S.ai.history.push({ action: r.action, thought: r.thought, result: resText || "ok" });
+      var multi = !!(r.actions && r.actions.length > 1);
+      S.ai.history.push({
+        step: step,
+        action: multi ? null : (r.action || null),
+        actions: multi ? r.actions : null,
+        label: label,
+        thought: r.thought || "",
+        think: r.think || "",
+        result: resText || "ok",
+        changed: (typeof r.changed === "boolean") ? r.changed : null
+      });
       if (S.ai.history.length > 60) S.ai.history = S.ai.history.slice(-40);
       setText("aiHint", (r.thought || label || "진행 중"));
       aiStatus("");
       aiChatUpdate(aiChat.liveId, { t: r.thought || label || "화면을 보고 있어요…" });
       if (r.done) { ended = r.message || "완료했어요."; break; }
-      await sleep(150);
+      await sleep(120);
     }
     var stopped = S.ai.stop;
     if (!ended) ended = stopped ? "중지했어요 (스텝 " + S.ai.step + "까지 했어요)" : "끝났어요.";
