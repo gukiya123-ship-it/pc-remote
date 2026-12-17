@@ -209,10 +209,44 @@ def now_iso():
     return datetime.now(KST).strftime("%Y-%m-%dT%H:%M:%S%z")
 
 
+def lan_address():
+    """이 PC의 같은 와이파이 주소(http://192.168.x.x:8765). 없으면 빈 문자열.
+
+    휴대폰이 같은 공유기 안에 있으면 cloudflared 터널을 거치지 않고 이 주소로 바로 붙는다
+    (v0.0.76 폰유즈: 로컬 주소를 0.9초만 기다려 보고, 없으면 터널로 넘어간다).
+    """
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+            # 실제로 패킷을 보내지 않는다. connect()는 커널이 고른 출구 인터페이스의 주소를 알려 줄 뿐이다.
+            probe.connect(("10.255.255.255", 1))
+            ip = probe.getsockname()[0]
+    except OSError:
+        ip = ""
+    if not ip or ip.startswith("127.") or ip == "0.0.0.0":
+        # 위 방법이 막힌 환경(방화벽·VPN)에서는 인터페이스 목록에서 사설 주소를 찾는다.
+        try:
+            ip = socket.gethostbyname(socket.gethostname())
+        except OSError:
+            ip = ""
+    if ip.startswith("127.") or ip == "0.0.0.0":
+        return ""
+    return "http://{}:{}".format(ip, PORT)
+
+
+LAN_STATE = {"last": ""}
+
+
 def publish_endpoint(url, state="ok", note=""):
-    """현재 터널 주소를 동기화 저장소에 올린다. 실패해도 에이전트는 계속 돈다."""
+    """현재 터널 주소를 동기화 저장소에 올린다. 실패해도 에이전트는 계속 돈다.
+
+    v0.0.76: 같은 필드에 이 PC의 로컬 주소(local_url)도 함께 올린다. 예전 PWA는 url 만 읽으므로
+    그대로 동작하고, 폰유즈는 local_url 을 먼저 시도한다. 터널이 없을 때는 올리지 않는다(폰이 밖에
+    있을 때 쓸 터널 주소가 사라지면 안 되므로, 주소 저장소의 최신 메시지에는 항상 터널이 들어 있다).
+    """
+    lan = lan_address()
     payload = {
         "url": url or "",
+        "local_url": lan,
         "state": state,
         "updated_at": now_iso(),
         "host": socket.gethostname(),
@@ -241,8 +275,9 @@ def publish_endpoint(url, state="ok", note=""):
         log("[!] 주소 동기화 실패:", exc)
         return False
     SYNC.update(ok=ok, at=time.time(), error="", sent=SYNC.get("sent", 0) + 1)
+    LAN_STATE["last"] = lan
     if url:
-        log("[sync] 주소를 올렸습니다:", url)
+        log("[sync] 주소를 올렸습니다:", url, "· 로컬:", lan or "없음")
     else:
         log("[sync] 주소를 비웠습니다(state={}).".format(state))
     return ok
@@ -260,7 +295,9 @@ def heartbeat_loop(stop_event):
             continue
         need_retry = not SYNC.get("ok")
         due_periodic = (now - last_sent) >= min(SYNC_HEARTBEAT, 600)
-        if woke_from_sleep or need_retry or due_periodic:
+        # v0.0.76: 공유기가 바뀌어 로컬 주소가 달라졌으면 다음 주기까지 기다리지 않고 곧바로 다시 올린다.
+        lan_moved = lan_address() != LAN_STATE["last"]
+        if woke_from_sleep or need_retry or due_periodic or lan_moved:
             if publish_endpoint(url, state=TUNNEL.get("state", "ok")):
                 last_sent = now
 
